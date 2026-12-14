@@ -672,6 +672,12 @@ function startApiChildProcess() {
                     require('./lib/emulated-local-replies').invalidateEmulatedDevices({ notifyParent: false });
                     break;
                 }
+                case 'HVAC_SOURCE_CHANGED': {
+                    if (['device', 'mqtt'].includes(msg.source)) {
+                        require('./lib/hvac-source').rememberSource(msg.homeId, msg.source);
+                    }
+                    break;
+                }
                 case 'UNBLOCK_BRIDGE': {
                     const { unblockBridge } = require('./lib/device-manager');
                     log('info', `[IPC] Received UNBLOCK_BRIDGE for ${msg.deviceId}`);
