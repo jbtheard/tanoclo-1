@@ -26,6 +26,40 @@ test.each([false, true])('cron keeps maintenance when external controller is %s'
     }
 });
 
+async function startupQueries(external) {
+    const db = require('../lib/db');
+    const previous = config.externalScheduler;
+    const sql = [];
+    const pool = { execute: vi.fn(async query => { sql.push(String(query)); return [[], []]; }) };
+    const offline = vi.spyOn(db, 'isOffline').mockReturnValue(false);
+    const getPool = vi.spyOn(db, 'getPool').mockReturnValue(pool);
+    vi.useFakeTimers();
+    config.externalScheduler = external;
+    try {
+        cron.start({});
+        for (let i = 0; i < 20; i++) await Promise.resolve();
+        return {
+            zones: sql.filter(q => q.includes('last_schedule_transition_at')).length,
+            homes: sql.filter(q => q.trim() === 'SELECT id FROM homes').length
+        };
+    } finally {
+        cron.stop();
+        config.externalScheduler = previous;
+        offline.mockRestore();
+        getPool.mockRestore();
+        vi.useRealTimers();
+    }
+}
+
+test('external scheduler mode skips the boot-time schedule pass', async () => {
+    const internal = await startupQueries(false);
+    const external = await startupQueries(true);
+    // checkZones reads zones once; presence and auto profiles each list homes.
+    expect(internal.zones).toBe(1);
+    expect(external.zones).toBe(0);
+    expect(internal.homes - external.homes).toBe(2);
+});
+
 test('external controller mode suppresses reactive control before it reads the database', async () => {
     const previous = config.externalController;
     const db = { getPool: vi.fn(() => { throw new Error('Unexpected database access'); }) };

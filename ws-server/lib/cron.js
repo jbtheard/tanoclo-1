@@ -158,11 +158,16 @@ function start({ broadcastTime, broadcastRfKey, pushZoneOverlayDelete, pushSched
     // Prevent cron intervals from keeping the process alive during crash paths
     for (const id of _intervals) id.unref();
 
-    // Initial run
+    // Initial run. The schedule tasks follow the same externalScheduler gate as
+    // their intervals: a one-off checkZones at boot would otherwise apply the
+    // internal schedule blocks (and push overlay deletes) to zones the external
+    // scheduler holds, on every restart.
     checkInactiveDevices();
-    checkZones();
-    evaluateAllHomesPresence().catch(() => { });
-    evaluateAllHomesAutoProfiles().catch(() => { });
+    if (!config.externalScheduler) {
+        checkZones();
+        evaluateAllHomesPresence().catch(() => { });
+        evaluateAllHomesAutoProfiles().catch(() => { });
+    }
     valveExercise.checkMonthlyValveExercise(db.getPool(), _mqttPublisher).catch(() => { });
 
     (async () => {
