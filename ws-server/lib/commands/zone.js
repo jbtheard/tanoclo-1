@@ -250,6 +250,7 @@ async function pushZoneOverlayDelete(homeId, zoneId) {
 
     const payloadBuffer = tlv.encode(entries);
     let sentCount = 0;
+    const mids = [];
     const bridge = api.findBridgeForHome(homeId);
     if (!bridge) {
         api._log('warn', `[cmd-api] No bridge connected for home ${homeId}, cannot push overlay delete`);
@@ -291,13 +292,16 @@ async function pushZoneOverlayDelete(homeId, zoneId) {
 
             api.sendViaBridge(bridge.bridgeId, bridge.bridgeClient, dev.ipv6_address, dev.udp_port || 5683, coapBytes);
             sentCount++;
+            mids.push(mid);
         }
     }
 
     return {
         type: 'OverlayDelete',
         field_6240: 'SCHEDULE',
-        devicesTargeted: sentCount
+        devicesTargeted: sentCount,
+        bridgeConnected: Boolean(bridge),
+        mids
     };
 }
 
@@ -356,6 +360,7 @@ async function pushScheduleTransition(homeId, zoneId) {
 
     const payloadBuffer = tlv.encode(entries);
     let sentCount = 0;
+    const mids = [];
     const bridge = api.findBridgeForHome(homeId);
     if (!bridge) {
         api._log('warn', `[cmd-api] No bridge connected for home ${homeId}, cannot push schedule transition`);
@@ -396,10 +401,11 @@ async function pushScheduleTransition(homeId, zoneId) {
 
             api.sendViaBridge(bridge.bridgeId, bridge.bridgeClient, dev.ipv6_address, dev.udp_port || 5683, coapBytes);
             sentCount++;
+            mids.push(mid);
         }
     }
 
-    return { type: 'ScheduleTransition', zoneId, devicesTargeted: sentCount };
+    return { type: 'ScheduleTransition', zoneId, devicesTargeted: sentCount, bridgeConnected: Boolean(bridge), mids };
 }
 
 async function pushZoneDazzleMode(homeId, zoneId, enabled) {

@@ -25,35 +25,84 @@ let _pushScheduleTransitionFn = null;
 let _mqttPublisher = null;
 let _mqttHaDiscovery = null;
 let _onStateChangeFn = null;
+let _waitForAckFn = null;
 
-const _retryQueue = [];
 const _intervals = [];
 const _timeouts = [];
 
-async function processRetryQueue() {
-    if (db.isOffline()) return;
-    if (_retryQueue.length === 0) return;
+/**
+ * Zone pushes that have not been confirmed yet, one per zone: "H:Z" -> { type, homeId, zoneId, attempts, waiting }.
+ * Every retry rebuilds the frame from the current state, so only the kind of push is kept.
+ */
+const _pendingPushes = new Map();
+const MAX_PUSH_ATTEMPTS = 10;
+// Longer than the transport's own retransmissions (about 185 s), which reject first.
+const PUSH_ACK_TIMEOUT_MS = 200 * 1000;
 
-    log('debug', `Processing retry queue with ${_retryQueue.length} pending commands`);
-    const tasks = [..._retryQueue];
-    _retryQueue.length = 0;
+function queueZonePush(type, homeId, zoneId) {
+    const key = `${homeId}:${zoneId}`;
+    const previous = _pendingPushes.get(key);
+    // A resume that never arrived still has to be a resume: only that frame ends the override on the valve.
+    const kind = previous?.type === 'pushZoneOverlayDelete' ? previous.type : type;
+    const push = { type: kind, homeId, zoneId, attempts: 0, waiting: false };
+    _pendingPushes.set(key, push);
+    return sendZonePush(key, push);
+}
 
-    for (const task of tasks) {
-        try {
-            if (task.type === 'pushZoneOverlayDelete' && _pushZoneOverlayDeleteFn) {
-                await _pushZoneOverlayDeleteFn(task.homeId, task.zoneId);
-            } else if (task.type === 'pushScheduleTransition' && _pushScheduleTransitionFn) {
-                await _pushScheduleTransitionFn(task.homeId, task.zoneId);
-            }
-        } catch (err) {
-            log('error', `Retry task failed: ${err.message}`);
-            const retries = (task.retries || 0) + 1;
-            if (retries < 10) {
-                _retryQueue.push({ ...task, retries });
-            } else {
-                log('warn', `Retry task abandoned after ${retries} retries: ${JSON.stringify(task)}`);
-            }
+/** Is this push still wanted? Not if the room was taken back, or an override now owns the valve. */
+async function isPushStillWanted({ homeId, zoneId }) {
+    if (config.externalScheduler) {
+        const [zones] = await db.getPool().execute('SELECT server_schedule_enabled FROM zones WHERE id = ? AND home_id = ?', [zoneId, homeId]);
+        if (Number(zones[0]?.server_schedule_enabled) !== 1) return false;
+    }
+    return !(await db.getZoneOverlay(homeId, zoneId));
+}
+
+async function sendZonePush(key, push) {
+    const settle = () => { if (_pendingPushes.get(key) === push) _pendingPushes.delete(key); };
+    const failed = (reason) => {
+        push.waiting = false;
+        push.attempts += 1;
+        if (push.attempts >= MAX_PUSH_ATTEMPTS) {
+            log('warn', `${push.type} for H:${push.homeId} Z:${push.zoneId} abandoned after ${push.attempts} attempts: ${reason}`);
+            settle();
+        } else {
+            log('warn', `${push.type} for H:${push.homeId} Z:${push.zoneId} not confirmed, will retry: ${reason}`);
         }
+    };
+
+    push.waiting = true;
+    try {
+        if (!(await isPushStillWanted(push))) return settle();
+        const fn = (push.type === 'pushZoneOverlayDelete' ? _pushZoneOverlayDeleteFn : _pushScheduleTransitionFn)
+            || _pushZoneOverlayDeleteFn;
+        if (!fn) return settle();
+
+        const result = await fn(push.homeId, push.zoneId);
+        if (result?.bridgeConnected === false) {
+            // Nothing was sent. Keep it without counting an attempt: the bridge can be away for hours.
+            push.waiting = false;
+            return;
+        }
+        if (!_waitForAckFn || !result?.mids?.length) return settle();
+
+        // Not awaited: a sleeping valve must not hold up the other rooms.
+        Promise.all(result.mids.map(mid => _waitForAckFn(mid, PUSH_ACK_TIMEOUT_MS))).then(acks => {
+            if (acks.every(ack => ack.ok)) settle();
+            else failed('rejected by the device');
+        }).catch(err => {
+            if (err.code === 'COMMAND_SUPERSEDED') settle();
+            else failed(err.message);
+        });
+    } catch (err) {
+        failed(err.message);
+    }
+}
+
+async function processPendingPushes() {
+    if (db.isOffline()) return;
+    for (const [key, push] of [..._pendingPushes]) {
+        if (!push.waiting) await sendZonePush(key, push);
     }
 }
 
@@ -62,8 +111,9 @@ async function processRetryQueue() {
  * @param {Object} opts
  * @param {Function} opts.broadcastTime - Function to broadcast time to all bridges
  * @param {Function} opts.pushZoneOverlayDelete - Function to resume schedule for a zone
+ * @param {Function} [opts.waitForAck] - Resolves when the device acknowledges a message id
  */
-function start({ broadcastTime, broadcastRfKey, pushZoneOverlayDelete, pushScheduleTransition, mqttPublisher, mqttHaDiscovery, onStateChange }) {
+function start({ broadcastTime, broadcastRfKey, pushZoneOverlayDelete, pushScheduleTransition, mqttPublisher, mqttHaDiscovery, onStateChange, waitForAck }) {
     _broadcastTimeFn = broadcastTime;
     _broadcastRfKeyFn = broadcastRfKey;
     _pushZoneOverlayDeleteFn = pushZoneOverlayDelete;
@@ -71,15 +121,23 @@ function start({ broadcastTime, broadcastRfKey, pushZoneOverlayDelete, pushSched
     _mqttPublisher = mqttPublisher;
     _mqttHaDiscovery = mqttHaDiscovery;
     _onStateChangeFn = onStateChange;
+    _waitForAckFn = waitForAck;
 
     log('info', 'Cron service started');
 
     // 1. Device Disconnect Check (Every 1 minute)
     _intervals.push(setInterval(checkInactiveDevices, 60 * 1000));
 
+    // 1b. Clear stale MQTT HVAC live readings (Every 1 minute).
+    // The home list is cached, so this stays quiet while every home is on device.
+    _intervals.push(setInterval(() => {
+        require('./mqtt-hvac').clearStaleHomes(db, _mqttPublisher).catch(e => log('debug', `[cron] HVAC MQTT stale clear error: ${e.message}`));
+    }, 60 * 1000));
+
     // 2. Zone Maintenance (Every 1 minute)
-    // Handles overlay expiry and schedule transitions
-    if (!config.externalScheduler) _intervals.push(setInterval(checkZones, 60 * 1000));
+    // Handles overlay expiry and schedule transitions. In external scheduler mode it only
+    // looks at the rooms handed over with zones.server_schedule_enabled.
+    _intervals.push(setInterval(checkZones, 60 * 1000));
 
     // 3. Time Sync (Every 4 hours)
     _intervals.push(setInterval(syncTime, 4 * 60 * 60 * 1000));
@@ -107,8 +165,8 @@ function start({ broadcastTime, broadcastRfKey, pushZoneOverlayDelete, pushSched
         }
     }, 60 * 60 * 1000));
 
-    // 7. Retry Queue Processor (Every 30 seconds)
-    _intervals.push(setInterval(processRetryQueue, 30 * 1000));
+    // 7. Unconfirmed zone pushes (Every 30 seconds)
+    _intervals.push(setInterval(processPendingPushes, 30 * 1000));
 
     // 8. HA Discovery re-publish (Every 24 hours backup)
     _intervals.push(setInterval(() => {
@@ -152,11 +210,15 @@ function start({ broadcastTime, broadcastRfKey, pushZoneOverlayDelete, pushSched
     // Prevent cron intervals from keeping the process alive during crash paths
     for (const id of _intervals) id.unref();
 
-    // Initial run
+    // Initial run. The schedule tasks follow the same externalScheduler gate as
+    // their intervals. checkZones applies its own per-room gate, so a restart never
+    // applies the internal schedule to zones the external scheduler holds.
     checkInactiveDevices();
-    checkZones();
-    evaluateAllHomesPresence().catch(() => { });
-    evaluateAllHomesAutoProfiles().catch(() => { });
+    checkZones().then(resumeHandedOverRooms);
+    if (!config.externalScheduler) {
+        evaluateAllHomesPresence().catch(() => { });
+        evaluateAllHomesAutoProfiles().catch(() => { });
+    }
     valveExercise.checkMonthlyValveExercise(db.getPool(), _mqttPublisher).catch(() => { });
 
     (async () => {
@@ -223,7 +285,9 @@ async function checkZones() {
     if (db.isOffline()) return;
     try {
         const pool = db.getPool();
-        const [zones] = await pool.execute('SELECT id, home_id, type, heating_type, underfloor_mass, early_start_enabled, last_schedule_transition_at, last_early_start_at, open_window_active, open_window_expiry FROM zones');
+        const [zones] = await pool.execute('SELECT id, home_id, type, heating_type, underfloor_mass, early_start_enabled, last_schedule_transition_at, last_early_start_at, open_window_active, open_window_expiry FROM zones'
+            + (config.externalScheduler ? ' WHERE server_schedule_enabled = 1' : ''));
+        if (zones.length === 0) return;
         const [overlays] = await pool.execute('SELECT zone_id, home_id, termination_expiry, termination_type FROM zone_overlays');
         const overlaysMap = new Map(overlays.map(o => [`${o.home_id}:${o.zone_id}`, o]));
 
@@ -235,9 +299,23 @@ async function checkZones() {
         }
 
         // Check and sync pending offline schedules
-        await checkAndSyncOfflineSchedules();
+        if (!config.externalScheduler) await checkAndSyncOfflineSchedules();
     } catch (err) {
         log('error', `checkZones error: ${err.message}`);
+    }
+}
+
+/**
+ * After a restart, tell every handed-over room to follow its schedule. A push that was still
+ * waiting when the process stopped is lost, and the block change it carried is already recorded.
+ */
+async function resumeHandedOverRooms() {
+    if (!config.externalScheduler || db.isOffline()) return;
+    try {
+        const [zones] = await db.getPool().execute('SELECT id, home_id FROM zones WHERE server_schedule_enabled = 1');
+        for (const zone of zones) await queueZonePush('pushZoneOverlayDelete', zone.home_id, zone.id);
+    } catch (err) {
+        log('error', `resumeHandedOverRooms error: ${err.message}`);
     }
 }
 
@@ -279,6 +357,9 @@ async function checkAndSyncOfflineSchedules() {
     }
 }
 
+/** Measurement fields of a zone that follows its schedule. */
+const NO_OVERLAY = Object.freeze({ field_6240: 0, field_6260: 0, field_6280: null, field_6440: 0 });
+
 /**
  * Maintenance for a single zone
  */
@@ -289,15 +370,32 @@ async function maintenanceZone(homeId, zoneId, zoneData, initialOverlay) {
         const now = new Date();
 
         let hasOverlay = !!initialOverlay;
+        let overlayExpired = false;
 
         // 1. Check Overlay Expiry
         if (hasOverlay && initialOverlay.termination_expiry) {
             const expiry = new Date(initialOverlay.termination_expiry);
             if (!isNaN(expiry.getTime()) && expiry <= now) {
-                log('info', `Overlay for Home ${homeId}, Zone ${zoneId} expired (${initialOverlay.termination_expiry}). Reverting to schedule.`);
-                await pool.execute('DELETE FROM zone_overlays WHERE zone_id = ? AND home_id = ?', [zoneId, homeId]);
-                changed = true;
-                hasOverlay = false;
+                // Matching the expiry leaves alone an override that replaced this one in the meantime.
+                const [deleted] = await pool.execute(
+                    'DELETE FROM zone_overlays WHERE zone_id = ? AND home_id = ? AND termination_expiry = ?',
+                    [zoneId, homeId, initialOverlay.termination_expiry]
+                );
+                if (deleted.affectedRows > 0) {
+                    log('info', `Overlay for Home ${homeId}, Zone ${zoneId} expired (${initialOverlay.termination_expiry}). Reverting to schedule.`);
+                    const scheduled = await db.getZoneScheduleState(homeId, zoneId);
+                    // Clear the override in the stored state too: pushes and the state served to the
+                    // valve start from the last measurement, and would repeat the old override.
+                    await db.insertMergedZoneMeasurement(homeId, zoneId, {
+                        ...NO_OVERLAY,
+                        field_6200: scheduled.targetTemp,
+                        field_61e0: scheduled.enabled,
+                        tado_mode: 'SCHEDULE'
+                    });
+                    changed = true;
+                    hasOverlay = false;
+                    overlayExpired = true;
+                }
             }
         }
 
@@ -327,7 +425,8 @@ async function maintenanceZone(homeId, zoneId, zoneData, initialOverlay) {
         const isProxied = home && home.is_proxied;
 
         // 2. Early Start Detection (Adaptive look-ahead: 30m radiators, 75m dry UFH, 150m screed UFH)
-        if (!isAway && !hasOverlay && zoneData.type === 'HEATING' && zoneData.early_start_enabled === 1) {
+        // Off in external scheduler mode: the plan already contains its own preheat.
+        if (!config.externalScheduler && !isAway && !hasOverlay && zoneData.type === 'HEATING' && zoneData.early_start_enabled === 1) {
             const nextBlock = await db.getNextScheduleBlock(homeId, zoneId);
             if (nextBlock) {
                 const tzName = await db.getHomeTimezone(homeId, zoneId);
@@ -378,30 +477,12 @@ async function maintenanceZone(homeId, zoneId, zoneData, initialOverlay) {
                 const targetTemp = (isDhw && isPowerOff) ? 0.0 : (currentBlock.setting?.temperature?.celsius ?? (isDhw ? 60.0 : 15.0));
                 log('info', `Schedule transition detected for Home ${homeId}, Zone ${zoneId}: ${targetTemp} °C (New block started at ${currentBlock.startTime}, power=${currentBlock.setting?.power || 'ON'})`);
 
-                const [currRows] = await pool.execute(
-                    'SELECT field_012d, field_0135, field_40a0 FROM zone_measurements WHERE zone_id = ? AND home_id = ? ORDER BY id DESC LIMIT 1',
-                    [zoneId, homeId]
-                );
-                const currMeas = currRows.length > 0 ? currRows[0] : {};
-
-                // Insert new measurement entry (cloning latest but with new field_6200 and field_61e0)
+                // Merged into the latest measurement. An active override keeps its own fields: clearing
+                // them here made Home Assistant show the schedule while the valve still held the override.
                 await db.insertMergedZoneMeasurement(homeId, zoneId, {
-                    field_012d: currMeas.field_012d ?? null,
-                    field_0135: currMeas.field_0135 ?? null,
-                    field_40a0: currMeas.field_40a0 ?? 0,
-                    link_state: currMeas.link_state ?? 'ONLINE',
-                    tado_mode: currMeas.tado_mode ?? 'SCHEDULE',
-                    field_6160: currMeas.field_6160 ?? 1,
-                    field_61e0: zoneEnabled,
-                    field_6240: currMeas.field_6240 ?? null,
-                    field_6280: currMeas.field_6280 ?? null,
                     field_6200: targetTemp,
-                    field_6260: currMeas.field_6260 ?? 0,
-                    field_6020: currMeas.field_6020 ?? 1,
-                    field_6180: currMeas.field_6180 ?? 0,
-                    field_62e0: currMeas.field_62e0 ?? 0,
-                    field_6440: currMeas.field_6440 ?? 0,
-                    open_window_detected: currMeas.open_window_detected ?? 0
+                    tado_mode: 'SCHEDULE',
+                    ...(hasOverlay ? {} : { ...NO_OVERLAY, field_61e0: zoneEnabled })
                 });
 
                 if (isDhw) {
@@ -426,22 +507,13 @@ async function maintenanceZone(homeId, zoneId, zoneData, initialOverlay) {
                 _onStateChangeFn(homeId, 'zone-state', { zoneId });
             }
 
-            try {
-                if (db.isOffline()) throw new Error('Database is offline');
-                if (hasOverlay && _pushZoneOverlayDeleteFn) {
-                    // Overlay expired — use overlay delete (includes field_6440 0x6440)
-                    await _pushZoneOverlayDeleteFn(homeId, zoneId);
-                } else if (_pushScheduleTransitionFn) {
-                    // Schedule transition — use transition push (no 0x6440)
-                    await _pushScheduleTransitionFn(homeId, zoneId);
-                } else if (_pushZoneOverlayDeleteFn) {
-                    // Fallback if pushScheduleTransition not injected
-                    await _pushZoneOverlayDeleteFn(homeId, zoneId);
-                }
-            } catch (err) {
-                log('error', `Failed to push state for H:${homeId} Z:${zoneId}, queueing for retry: ${err.message}`);
-                _retryQueue.push({ type: 'pushScheduleTransition', homeId, zoneId, retries: 0 });
+            // Tell Home Assistant now, instead of at the zone's next temperature report.
+            if (_mqttPublisher) {
+                await _mqttPublisher.publishLatestZoneState(homeId, zoneId)
+                    .catch(e => log('debug', `[cron] Zone state publish failed for H:${homeId} Z:${zoneId}: ${e.message}`));
             }
+            // Only the overlay delete carries the resume flag (0x6440) that ends an override on the valve.
+            await queueZonePush(overlayExpired ? 'pushZoneOverlayDelete' : 'pushScheduleTransition', homeId, zoneId);
         }
 
     } catch (err) {
@@ -624,6 +696,7 @@ function stop() {
     for (const id of _timeouts) clearTimeout(id);
     _intervals.length = 0;
     _timeouts.length = 0;
+    _pendingPushes.clear();
     log('info', 'Cron service stopped');
 }
 

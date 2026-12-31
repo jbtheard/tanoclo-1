@@ -539,6 +539,7 @@ async function startServer() {
         broadcastRfKey,
         pushZoneOverlayDelete: commandApi.pushZoneOverlayDelete,
         pushScheduleTransition: commandApi.pushScheduleTransition,
+        waitForAck: commandApi.waitForAck,
         mqttPublisher,
         mqttHaDiscovery,
         onStateChange: deps.onStateChange
@@ -666,6 +667,16 @@ function startApiChildProcess() {
                             log('error', `Failed to auto-disable pairing for ${expiredSerial}: ${err.message}`);
                         }
                     });
+                    break;
+                }
+                case 'INVALIDATE_EMULATED_DEVICES': {
+                    require('./lib/emulated-local-replies').invalidateEmulatedDevices({ notifyParent: false });
+                    break;
+                }
+                case 'HVAC_SOURCE_CHANGED': {
+                    if (['device', 'mqtt'].includes(msg.source)) {
+                        require('./lib/hvac-source').rememberSource(msg.homeId, msg.source);
+                    }
                     break;
                 }
                 case 'UNBLOCK_BRIDGE': {

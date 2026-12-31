@@ -9,6 +9,7 @@ const { getLocalParts, parseLocalTimeInTimezone } = require('./utils');
 const { overlayModeFor, parsePresetCommand } = require('./overlay-codes');
 const gasEnergy = require('./gas-energy-analyzer');
 const { ingestWeather } = require('./mqtt-weather');
+const { ingestHvac } = require('./mqtt-hvac');
 const { SerialCommandQueue, commandScope } = require('./serial-command-queue');
 
 let mqttClient = null;
@@ -62,6 +63,12 @@ function init(_mqttClient, _db, _commandApi, _mqttPublisher, _log, _onStateChang
     mqttClient.subscribe('tado/tanoclo/h/+/weather/telemetry', (topic, payload) => {
         return commandQueue.run(topic, () => ingestWeather(db, mqttPublisher, topic, payload)).catch(err => {
             if (log) log('error', `[mqtt-commands] Error handling weather telemetry for topic ${topic}: ${err.message}`);
+        });
+    });
+
+    mqttClient.subscribe('tado/tanoclo/h/+/hvac/telemetry', (topic, payload) => {
+        return commandQueue.run(topic, () => ingestHvac(db, mqttPublisher, topic, payload)).catch(err => {
+            if (log) log('error', `[mqtt-commands] Error handling HVAC telemetry for topic ${topic}: ${err.message}`);
         });
     });
 
@@ -549,6 +556,21 @@ async function handleCommand(topic, payload) {
 
                 // Republish zone details
                 _pub(`tado/tanoclo/h/${homeId}/z/${zoneId}/early_start`, enabled ? 'ON' : 'OFF');
+            } else if (command === 'server_schedule') {
+                // Only matters with external_scheduler: hands this one room to the server's schedule.
+                const value = String(payload).trim().toUpperCase();
+                if (value !== 'ON' && value !== 'OFF') {
+                    if (log) log('warn', `[mqtt-commands] Ignoring server_schedule "${payload}" for zone ${zoneId}`);
+                    return;
+                }
+                let enabled = value === 'ON';
+                if (enabled && !(await db.getCurrentScheduleBlock(homeId, zoneId))) {
+                    // Without blocks the server would fall back to a fixed 20 °C.
+                    if (log) log('warn', `[mqtt-commands] Zone ${zoneId} has no schedule; not handing it to the server`);
+                    enabled = false;
+                }
+                await pool.execute('UPDATE zones SET server_schedule_enabled = ? WHERE id = ? AND home_id = ?', [enabled ? 1 : 0, zoneId, homeId]);
+                _pub(`tado/tanoclo/h/${homeId}/z/${zoneId}/server_schedule`, enabled ? 'ON' : 'OFF');
             } else if (command === 'offline_schedule_enabled') {
                 const enabled = String(payload).toUpperCase() === 'ON';
                 await commandApi.pushOfflineScheduleEnable(homeId, zoneId, enabled).catch(err => {

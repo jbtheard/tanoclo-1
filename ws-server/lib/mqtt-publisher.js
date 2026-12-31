@@ -176,6 +176,7 @@ async function publishFullState() {
             _pub(`${BASE_TOPIC}/h/${zone.home_id}/z/${zone.id}/name`, zone.name);
             _pub(`${BASE_TOPIC}/h/${zone.home_id}/z/${zone.id}/type`, zone.type);
             _pub(`${BASE_TOPIC}/h/${zone.home_id}/z/${zone.id}/early_start`, zone.early_start_enabled === 1 ? 'ON' : 'OFF');
+            _pub(`${BASE_TOPIC}/h/${zone.home_id}/z/${zone.id}/server_schedule`, zone.server_schedule_enabled === 1 ? 'ON' : 'OFF');
 
             if (zone.type !== 'HOT_WATER' && zone.type !== 'DHW') {
                 _pub(`${BASE_TOPIC}/h/${zone.home_id}/z/${zone.id}/open_window`, zone.open_window_active === 1 ? 'ON' : 'OFF');
@@ -690,7 +691,12 @@ async function publishHvacTelemetry(homeId, fields) {
     _pub(`${BASE_TOPIC}/h/${homeId}/boiler/return_temperature`, ret);
     _pub(`${BASE_TOPIC}/h/${homeId}/boiler/control_setpoint`, setpoint);
     _pub(`${BASE_TOPIC}/h/${homeId}/boiler/modulation`, modulation);
-    _pub(`${BASE_TOPIC}/h/${homeId}/boiler/boiler_active`, Number(active) === 1 ? 'ON' : 'OFF');
+    // Only a known flame state is published. A report without it (a settings-only
+    // device report, or one with live fields stripped in mqtt mode) must not
+    // turn a burning boiler OFF.
+    if (active !== undefined && active !== null) {
+        _pub(`${BASE_TOPIC}/h/${homeId}/boiler/boiler_active`, Number(active) === 1 ? 'ON' : 'OFF');
+    }
     _pub(`${BASE_TOPIC}/h/${homeId}/boiler/water_pressure_bar`, press);
     _pub(`${BASE_TOPIC}/h/${homeId}/boiler/dhw_target_temperature`, dhwTarget);
     _pub(`${BASE_TOPIC}/h/${homeId}/boiler/burner_starts`, starts);
