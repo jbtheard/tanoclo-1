@@ -30,7 +30,7 @@ function checkFile(filePath) {
     const declared = new Set([
       'require', 'module', 'exports', 'console', 'process', 'Buffer', 'setTimeout', 'clearTimeout',
       'setInterval', 'clearInterval', 'Math', 'Date', 'JSON', 'Error', 'Promise', 'Object', 'Array',
-      'String', 'Number', 'Boolean', 'RegExp', 'Map', 'Set', 'undefined', 'parseInt', 'parseFloat',
+      'String', 'Number', 'Boolean', 'RegExp', 'Map', 'Set', 'WeakMap', 'undefined', 'parseInt', 'parseFloat',
       'global', 'Intl', '__dirname', '__filename', 'encodeURIComponent', 'decodeURIComponent',
       'isNaN', 'isFinite', 'URL', 'Infinity', 'NaN', 'URLSearchParams', 'BigInt', 'fetch',
       'Uint8Array', 'Uint16Array', 'Uint32Array', 'Int8Array', 'Int16Array', 'Int32Array',

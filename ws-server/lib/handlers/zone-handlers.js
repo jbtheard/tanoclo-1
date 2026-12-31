@@ -10,6 +10,7 @@ const { getLogger } = require('../logger');
 const log = getLogger();
 const coapHelpers = require('./coap-helpers');
 const wsBridge = require('../ws-bridge');
+const schedulePush = require('../schedule-push');
 
 let db, coap, tlv, config, ZS_SCHEMA, mqttPublisher;
 let ipv6ToDevice;
@@ -35,7 +36,7 @@ async function handleZoneExtui(ws, frame, coapMsg, decoded, peerInfo, pathInfo) 
     log('debug', `ZONE_EXTUI z/${zoneId}: ${JSON.stringify(decoded.fields)}`);
 
     if (zoneId != null) {
-        await db.insertZoneState(pathInfo.homeId, zoneId, decoded.fields);
+        await db.insertZoneState(pathInfo.homeId, zoneId, await schedulePush.acceptReport(pathInfo.homeId, zoneId, decoded.fields));
         if (typeof onStateChange === 'function') {
             onStateChange(pathInfo.homeId, 'zone-state', { zoneId });
         }
@@ -307,10 +308,11 @@ async function handleZoneState(ws, frame, coapMsg, decoded, peerInfo, pathInfo) 
     log('debug', `ZONE_STATE z/${zoneId || 'null'}: ${JSON.stringify(decoded.fields)}`);
 
     if (zoneId != null) {
-        await db.insertZoneState(homeId, zoneId, decoded.fields);
+        const fields = await schedulePush.acceptReport(homeId, zoneId, decoded.fields);
+        await db.insertZoneState(homeId, zoneId, fields);
 
-        const mode = decoded.fields['0x6240'];
-        const resumeEvent = decoded.fields['0x6440'];
+        const mode = fields['0x6240'];
+        const resumeEvent = fields['0x6440'];
 
         if (resumeEvent || mode === 0) {
             log('debug', `ZONE_STATE: Removing overlay for Z:${zoneId} (resumeEvent=${resumeEvent}, mode=${mode})`);
@@ -331,12 +333,13 @@ async function handleZoneState(ws, frame, coapMsg, decoded, peerInfo, pathInfo) 
                 log('error', `Failed to insert cleared overlay state measurement for ${zoneId}: ${err.message}`);
             }
         } else if (mode === 3 || mode === 1 || mode === 2) {
-            const hasSetpoint = (decoded.fields['0x6260'] === 1 || decoded.fields['0x6260'] === true);
-            const temp = (hasSetpoint && mode !== 1) ? decoded.fields['0x6280'] : null;
+            const hasSetpoint = (fields['0x6260'] === 1 || fields['0x6260'] === true);
+            const temp = (hasSetpoint && mode !== 1) ? fields['0x6280'] : null;
             log('debug', `ZONE_STATE: Syncing active overlay for Z:${zoneId} (mode=${mode}, temp=${temp})`);
             await db.upsertZoneOverlay(homeId, zoneId, mode, temp, hasSetpoint).catch(err => {
                 log('error', `Failed to upsert overlay for ${zoneId}: ${err.message}`);
             });
+            await schedulePush.overrideSet(homeId, zoneId);
         }
 
         if (mqttPublisher) {

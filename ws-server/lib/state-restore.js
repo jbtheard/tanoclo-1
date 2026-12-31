@@ -10,6 +10,7 @@ const { getLogger } = require('./logger');
 const log = getLogger('state-restore');
 const commandApi = require('./command-api');
 const { OVERLAY_MODE } = require('./overlay-codes');
+const schedulePush = require('./schedule-push');
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
@@ -92,6 +93,7 @@ async function restoreSnapshot(homeId, snapshotId) {
                     const overlayMode = fields['0x6240'];
 
                     if (overlayMode === OVERLAY_MODE.SCHEDULE || overlayMode === undefined || overlayMode === null) {
+                        await schedulePush.clearOverride(homeId, parseInt(zoneId));
                         await commandApi.pushZoneOverlayDelete(homeId, parseInt(zoneId));
                     } else {
                         let setting = { power: 'ON' };

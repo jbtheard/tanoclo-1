@@ -113,8 +113,29 @@ function supersededCommandError() {
 function replaceZoneState(item) {
     const previous = _latestZoneState.get(item.resourceKey);
     _latestZoneState.set(item.resourceKey, item);
-    if (!previous) return;
+    if (previous) dropZoneState(previous);
+}
 
+function cancelMatching(matches) {
+    for (const item of [..._latestZoneState.values()]) {
+        if (!matches(item)) continue;
+        releaseZoneState(item);
+        dropZoneState(item);
+    }
+}
+
+/** Stop repeating these zone-state writes. Their waitForAck rejects with COMMAND_SUPERSEDED. */
+function cancelZoneStates(mids) {
+    cancelMatching(item => mids.includes(item.mid));
+}
+
+/** Stop repeating every zone-state write this process has in flight for one zone. */
+function cancelZone(homeId, zoneId) {
+    const bridgeId = findBridgeForHome(homeId)?.bridgeId;
+    cancelMatching(item => item.bridgeId === bridgeId && Number(JSON.parse(item.resourceKey)[3]) === Number(zoneId));
+}
+
+function dropZoneState(previous) {
     _supersededMids.delete(previous.mid);
     _supersededMids.set(previous.mid, Date.now());
     if (_supersededMids.size > MAX_SUPERSEDED_MIDS) {
@@ -136,9 +157,9 @@ function replaceZoneState(item) {
         callback.reject(supersededCommandError());
     }
 
-    const queue = _bridgePacingQueues.get(item.bridgeId);
+    const queue = _bridgePacingQueues.get(previous.bridgeId);
     if (queue) {
-        _bridgePacingQueues.set(item.bridgeId, queue.filter(entry => entry.resourceKey !== item.resourceKey));
+        _bridgePacingQueues.set(previous.bridgeId, queue.filter(entry => entry !== previous));
     }
 }
 
@@ -615,6 +636,8 @@ module.exports = {
     isTaNoCloOriginatedMid,
     findBridgeForHome,
     sendViaBridge,
+    cancelZoneStates,
+    cancelZone,
     scheduleRetry,
     handleAckReceived,
     clearPendingRetries,

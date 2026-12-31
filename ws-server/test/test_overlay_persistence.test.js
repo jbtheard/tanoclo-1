@@ -174,6 +174,27 @@ test('legacy test suite runs successfully', async () => {
               console.log('SUCCESS: PUT overlay request successfully fell through to zones.js and persisted to DB!');
               console.log('Persisted Row:', rows[0]);
   
+              console.log('5b. An overlay until the next block gets an expiry in both spellings...');
+              const [timetable] = await pool.execute(
+                  "INSERT INTO zone_timetables (home_id, zone_id, type, is_active) VALUES (?, ?, 'ONE_DAY', 1)", [testHomeId, testZoneId]);
+              for (const [start, end] of [['00:00', '12:00'], ['12:00', '24:00']]) {
+                  await pool.execute(
+                      `INSERT INTO schedule_blocks (home_id, timetable_id, day_type, start_time, end_time, setting_temp_celsius)
+                       VALUES (?, ?, 'MONDAY_TO_SUNDAY', ?, ?, 18)`, [testHomeId, timetable.insertId, start, end]);
+              }
+              for (const type of ['TADO_MODE', 'NEXT_TIME_BLOCK']) {
+                  const res = await makeRequest('PUT', port, `/api/v2/homes/${testHomeId}/zones/${testZoneId}/overlay`, {
+                      setting: { type: 'HEATING', power: 'ON', temperature: { celsius: 22.0 } },
+                      termination: { typeSkillBasedApp: type }
+                  }, accessToken);
+                  expect(res.statusCode).toBe(200);
+                  [rows] = await pool.execute('SELECT * FROM zone_overlays WHERE zone_id = ?', [testZoneId]);
+                  const inMs = new Date(rows[0].termination_expiry).getTime() - Date.now();
+                  expect(rows[0].termination_type).toBe(type);
+                  expect(inMs).toBeGreaterThan(0);
+                  expect(inMs).toBeLessThanOrEqual(12 * 60 * 60 * 1000);
+              }
+  
               console.log('6. Testing DELETE /api/v2/homes/:homeId/zones/:zoneId/overlay (must fall through to zones.js)...');
               const delRes = await makeRequest('DELETE', port, `/api/v2/homes/${testHomeId}/zones/${testZoneId}/overlay`, null, accessToken);
               console.log('DELETE Status:', delRes.statusCode);
