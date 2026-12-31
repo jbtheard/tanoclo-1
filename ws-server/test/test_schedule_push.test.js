@@ -35,7 +35,8 @@ test('the API process hands its resume to the main process', async () => {
     process.env.IS_CHILD_PROCESS = 'true';
     process.send = message => sent.push(message);
     await commandApi.pushZoneOverlayDelete(HOME, 1);
-    expect(sent).toEqual([{ type: 'ZONE_RESUME_SENT', homeId: HOME, zoneId: 1 }]);
+    expect(sent).toEqual([{ type: 'SCHEDULE_PUSH', action: 'resume', homeId: HOME, zoneId: 1 }]);
+    expect(world.framesFor(1)).toEqual([]);
 });
 
 test('the main process sends it until the valve confirms it', async () => {
@@ -44,7 +45,7 @@ test('the main process sends it until the valve confirms it', async () => {
     await world.minutes(5);
     const count = world.framesFor(1).length;
     world.disconnectBridge();
-    await schedulePush.resumeSentByApi(HOME, 1);
+    await schedulePush.fromApi({ action: 'resume', homeId: HOME, zoneId: 1 });
     await world.minutes(10);
     expect(world.framesFor(1)).toHaveLength(count);
     world.connectBridge();
@@ -56,7 +57,37 @@ test('the main process sends it until the valve confirms it', async () => {
 test('the main process leaves a room of Home Assistant alone', async () => {
     createRoom(0);
     await world.start();
-    await schedulePush.resumeSentByApi(HOME, 1);
+    await schedulePush.fromApi({ action: 'resume', homeId: HOME, zoneId: 1 });
     await world.minutes(5);
     expect(world.framesFor(1)).toEqual([]);
+});
+
+test('the API process still sends the resume of a room Home Assistant owns', async () => {
+    createRoom(0);
+    process.env.IS_CHILD_PROCESS = 'true';
+    process.send = () => { };
+    await commandApi.pushZoneOverlayDelete(HOME, 1);
+    expect(world.framesFor(1)).toHaveLength(1);
+});
+
+test('an override set through the API stops the resume the main process is repeating', async () => {
+    createRoom(1);
+    await world.start();
+    await world.minutes(5);
+    world.autoAck = false;
+    await schedulePush.fromApi({ action: 'resume', homeId: HOME, zoneId: 1 });
+    world.setOverlay(1, 23);
+    await schedulePush.fromApi({ action: 'override', homeId: HOME, zoneId: 1 });
+    const count = world.framesFor(1).length;
+    await world.minutes(20);
+    expect(world.framesFor(1)).toHaveLength(count);
+});
+
+test('the API process reports an override it sends', async () => {
+    createRoom(1);
+    const sent = [];
+    process.env.IS_CHILD_PROCESS = 'true';
+    process.send = message => sent.push(message.action);
+    await commandApi.pushZoneOverlay(HOME, 1, { power: 'ON', temperature: { celsius: 22 } }, { type: 'MANUAL' });
+    expect(sent).toEqual(['override']);
 });

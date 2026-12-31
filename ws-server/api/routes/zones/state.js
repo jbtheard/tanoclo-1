@@ -12,7 +12,8 @@ const { getLogger } = require('../../../lib/logger');
 const commandApi = require('../../../lib/command-api');
 const { mapDevice } = require('../../../lib/mappers');
 const { parseUtcDate, getLocalParts, parseLocalTimeInTimezone, getDayBoundsInTimezone } = require('../../../lib/utils');
-const { overlayModeFor, endsAtNextBlock } = require('../../../lib/overlay-codes');
+const { overlayModeFor } = require('../../../lib/overlay-codes');
+const schedulePush = require('../../../lib/schedule-push');
 const mqttPublisher = require('../../../lib/mqtt-publisher');
 const {
     checkZoneConfigReadonly,
@@ -482,7 +483,7 @@ async function applyOverlay(homeId, zoneId, setting, termination, pool) {
         termDuration = resolvedTermination?.durationInSeconds || 3600;
         const expiryDate = new Date(Date.now() + termDuration * 1000);
         termExpiry = expiryDate.toISOString(); // Always store UTC ISO string
-    } else if (endsAtNextBlock(termType)) {
+    } else if (await schedulePush.expiresAtNextBlock(homeId, zoneId, termType)) {
         const nextBlock = await db.getNextScheduleBlock(homeId, zoneId);
         if (nextBlock && nextBlock.startTime) {
             const tzName = await getHomeTimezone(homeId, zoneId);
@@ -548,7 +549,7 @@ async function applyOverlay(homeId, zoneId, setting, termination, pool) {
 }
 
 async function removeOverlay(homeId, zoneId, pool) {
-    await pool.execute('DELETE FROM zone_overlays WHERE zone_id = ? AND home_id = ?', [zoneId, homeId]);
+    await schedulePush.clearOverride(homeId, zoneId);
 
     await db.insertMergedZoneMeasurement(homeId, zoneId, {
         '0x6240': 0,

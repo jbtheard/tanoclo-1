@@ -296,6 +296,7 @@ async function maintenanceZone(homeId, zoneId, zoneData, initialOverlay) {
         if (hasOverlay && initialOverlay.termination_expiry) {
             const expiry = new Date(initialOverlay.termination_expiry);
             if (!isNaN(expiry.getTime()) && expiry <= now) {
+                schedulePush.overrideEnding(homeId, zoneId);
                 // Matching the expiry leaves alone an override that replaced this one in the meantime.
                 const [deleted] = await pool.execute(
                     'DELETE FROM zone_overlays WHERE zone_id = ? AND home_id = ? AND termination_expiry = ?',

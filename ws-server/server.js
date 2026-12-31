@@ -646,9 +646,9 @@ function startApiChildProcess() {
                     });
                     break;
                 }
-                case 'ZONE_RESUME_SENT': {
-                    require('./lib/schedule-push').resumeSentByApi(msg.homeId, msg.zoneId).catch(err => {
-                        log('warn', `Failed to follow the resume of zone ${msg.zoneId}: ${err.message}`);
+                case 'SCHEDULE_PUSH': {
+                    require('./lib/schedule-push').fromApi(msg).catch(err => {
+                        log('warn', `Schedule push '${msg.action}' for zone ${msg.zoneId} failed: ${err.message}`);
                     });
                     break;
                 }

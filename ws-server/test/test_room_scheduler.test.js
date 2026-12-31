@@ -388,3 +388,123 @@ describe('valve report that crosses the resume', () => {
         expect(world.overlays.has(1)).toBe(true);
     });
 });
+
+describe('override and resume that cross each other', () => {
+    const room = { id: 1, blocks: DAY, server_schedule_enabled: 1, last_schedule_transition_at: '2027-01-04T09:00:30.000Z' };
+    const start = async (overrides = {}) => {
+        world = createWorld({ now: '2027-01-04T10:00:00Z', zones: [{ ...room, ...overrides }] });
+        await world.start();
+        await world.minutes(1);
+    };
+
+    test('a valve that missed the last override does not bring an earlier one back', async () => {
+        await start();
+        world.setOverlay(1, 25);
+        world.autoAck = false;
+        await world.command(1, 'target_temperature', '22');
+        await world.command(1, 'preset_mode', 'schedule');
+        await world.valveReports(1, 25, 2);
+        expect(world.overlays.has(1)).toBe(false);
+    });
+
+    test('an override set on the valve is not cancelled by a resume still being repeated', async () => {
+        await start();
+        world.setOverlay(1, 25);
+        world.autoAck = false;
+        await world.command(1, 'preset_mode', 'schedule');
+        await world.valveReports(1, 21, 2);
+        const count = world.framesFor(1).length;
+        await world.minutes(10);
+        expect(world.framesFor(1)).toHaveLength(count);
+        expect(world.overlays.get(1).setting_temp_celsius).toBe(21);
+    });
+
+    test('an override set while a retry is being prepared wins', async () => {
+        await start();
+        world.setOverlay(1, 25, { type: 'TIMER', minutes: 1 });
+        let armed = true;
+        world.beforeDeviceRead = async () => {
+            if (!armed) return;
+            armed = false;
+            world.setOverlay(1, 23);
+        };
+        await world.minutes(5);
+        expect(world.overlays.get(1).setting_temp_celsius).toBe(23);
+        expect(world.framesFor(1).filter(f => f['0x6440'] === 1)).toHaveLength(1); // the one at start
+    });
+
+    test('a manual override on the valve at the temperature of the timer that just ended is kept', async () => {
+        await start();
+        world.setOverlay(1, 25, { type: 'TIMER', minutes: 1 });
+        await world.minutes(3);
+        await world.valveReports(1, 25, 2);
+        expect(world.overlays.get(1)).toMatchObject({ setting_temp_celsius: 25, termination_type: 'MANUAL' });
+    });
+
+    test.each([['timer', async () => { }], ['command', () => world.command(1, 'preset_mode', 'schedule')]])(
+        'a report in the middle of clearing the override by %s is not stored', async (how, clear) => {
+            await start();
+            world.setOverlay(1, 25, { type: 'TIMER', minutes: how === 'timer' ? 1 : 60 });
+            world.afterOverlayDelete = () => { world.afterOverlayDelete = null; world.valveReports(1, 25, 3); };
+            await clear();
+            await world.minutes(3);
+            expect(world.overlays.has(1)).toBe(false);
+            expect(world.framesFor(1).at(-1)).toMatchObject({ '0x6240': 0, '0x6440': 1 });
+        });
+
+    test('an ended override without a temperature does not come back', async () => {
+        await start();
+        world.setOverlay(1, null, { type: 'TIMER', minutes: 1 });
+        await world.minutes(3);
+        await world.valveReports(1, undefined, 3);
+        expect(world.overlays.has(1)).toBe(false);
+    });
+
+    test('reports without acknowledgements do not cause a stream of new resumes', async () => {
+        await start();
+        world.setOverlay(1, 25, { type: 'TIMER', minutes: 1 });
+        world.autoAck = false;
+        await world.minutes(3);
+        for (let i = 0; i < 60; i++) {
+            await world.valveReports(1, 25);
+            await world.minutes(1);
+        }
+        expect(new Set(world.framesFor(1).map(f => f.mid)).size).toBeLessThanOrEqual(22);
+    });
+
+    test('a resume with no device to send to is sent once there is one', async () => {
+        await start();
+        world.setOverlay(1, 25, { type: 'TIMER', minutes: 1 });
+        world.noDevices = true;
+        await world.minutes(5);
+        world.noDevices = false;
+        await world.minutes(20);
+        expect(world.framesFor(1).at(-1)).toMatchObject({ '0x6240': 0, '0x6440': 1, '0x6200': 17 });
+        expect(world.framesFor(1).length).toBeGreaterThan(1);
+    });
+
+    test('a second device that never answers does not make the room ignore its valve', async () => {
+        await start();
+        world.driver = 'BU99';
+        world.setOverlay(1, 25);
+        await world.command(1, 'preset_mode', 'schedule');
+        await world.minutes(60);
+        await world.valveReports(1, 25, 2);
+        expect(world.overlays.has(1)).toBe(true);
+    });
+
+    test('a timer after "Until next schedule change" lasts its own time', async () => {
+        await start({ default_overlay_duration: 1800 });
+        world.setOverlay(1, 22);
+        await world.command(1, 'preset_mode', 'Until next schedule change');
+        await world.command(1, 'preset_mode', 'timer');
+        expect(world.overlays.get(1).termination_duration_seconds).toBe(1800);
+    });
+
+    test('a room Home Assistant still owns gets no expiry on "Until next schedule change"', async () => {
+        await start({ server_schedule_enabled: 0 });
+        world.setOverlay(1, 22);
+        await world.command(1, 'preset_mode', 'Until next schedule change');
+        expect(world.overlays.get(1)).toMatchObject({ termination_expiry: null, termination_duration_seconds: null });
+    });
+});

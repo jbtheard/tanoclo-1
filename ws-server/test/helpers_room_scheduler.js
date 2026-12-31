@@ -90,6 +90,7 @@ function createWorld({ now, external = true, zones }) {
         }
         if (/^DELETE FROM zone_overlays/.test(q)) {
             if (world.beforeOverlayDelete) world.beforeOverlayDelete();
+            if (world.afterOverlayDelete) setTimeout(world.afterOverlayDelete, 0);
             const row = world.overlays.get(Number(params[0]));
             if (row && (!q.includes('termination_expiry') || row.termination_expiry === params[2])) {
                 world.overlays.delete(Number(params[0]));
@@ -97,10 +98,14 @@ function createWorld({ now, external = true, zones }) {
             }
             return [{ affectedRows: 0 }];
         }
+        if (/^SELECT field_6240, field_6280 FROM zone_measurements/.test(q)) {
+            const [zone, , mode, since] = params;
+            return [world.measurements.filter(m => m.zone_id === Number(zone) && Number(m.field_6240) === mode && m.timestamp >= since)
+                .map(m => ({ field_6240: m.field_6240, field_6280: m.field_6280 }))];
+        }
         if (/FROM zone_measurements/.test(q)) {
             const rows = world.measurements.filter(m => m.zone_id === Number(params[0]) &&
-                (!q.includes('field_6240 IS NOT NULL') || m.field_6240 !== null) &&
-                (!q.includes('field_6240 > 0') || m.field_6240 > 0));
+                (!q.includes('field_6240 IS NOT NULL') || m.field_6240 !== null));
             if (!rows.length) return [[]];
             const row = rows[rows.length - 1];
             // Return only the selected columns, as MariaDB does.
@@ -124,9 +129,14 @@ function createWorld({ now, external = true, zones }) {
             const block = q.includes('start_time ASC') ? blocks[0] : blocks[blocks.length - 1];
             return [block ? [block] : []];
         }
+        if (/FROM heating_circuits/.test(q)) return [world.driver ? [{ number: 1, driver_serial_no: world.driver }] : []];
         if (/FROM devices d/.test(q)) {
+            if (world.beforeDeviceRead) await world.beforeDeviceRead();
+            if (world.noDevices) return [[]];
             const id = Number(params[1]);
-            return [[{ serial_no: `VA${id}`, home_id: HOME, zone_id: id, ipv6_address: `fd00::${id}`, udp_port: 5683 }]];
+            const driver = world.driver
+                ? [{ serial_no: world.driver, home_id: HOME, zone_id: id, ipv6_address: 'fd00::99', udp_port: 5683 }] : [];
+            return [[...driver, { serial_no: `VA${id}`, home_id: HOME, zone_id: id, ipv6_address: `fd00::${id}`, udp_port: 5683 }]];
         }
         return [[]];
     }
@@ -148,8 +158,9 @@ function createWorld({ now, external = true, zones }) {
         sendToDevice(bridgeId, frame) {
             const state = decodeZoneState(frame);
             if (!state) return;
+            state.toDriver = wsBridge.ipv6ToBytes(wsBridge.parse(frame).ipv6).equals(wsBridge.ipv6ToBytes('fd00::99'));
             world.frames.push(state);
-            if (world.autoAck) setTimeout(() => transport.handleAckReceived(state.mid, { deviceId: 'VA', coapMsg: { code: 0x44 } }), 100);
+            if (world.autoAck && !state.toDriver) setTimeout(() => transport.handleAckReceived(state.mid, { deviceId: 'VA', coapMsg: { code: 0x44 } }), 100);
         }
     });
 

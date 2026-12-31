@@ -31,6 +31,7 @@ async function handleZoneOverlay(req, res, homeId, zoneId) {
 }
 
 async function pushZoneOverlay(homeId, zoneId, setting, termination) {
+    schedulePush.overrideSet(homeId, zoneId);
     const dbDevices = await api._db.getDevicesInZone(homeId, zoneId);
     const prevState = await api._db.getZoneState(homeId, zoneId) || {};
 
@@ -204,8 +205,14 @@ async function handleZoneOverlayDelete(req, res, homeId, zoneId) {
     }
 }
 
-/** @param {boolean} [opts.tracked] - The caller follows the acknowledgement itself. */
-async function pushZoneOverlayDelete(homeId, zoneId, { tracked = false } = {}) {
+/**
+ * @param {boolean} [opts.tracked] - The caller follows the acknowledgement itself
+ * @param {Function} [opts.stillWanted] - Asked just before sending; false sends nothing
+ */
+async function pushZoneOverlayDelete(homeId, zoneId, { tracked = false, stillWanted = null } = {}) {
+    if (!tracked && await schedulePush.handOverResume(homeId, zoneId)) {
+        return { type: 'OverlayDelete', field_6240: 'SCHEDULE', handedOver: true };
+    }
     const dbDevices = await api._db.getDevicesInZone(homeId, zoneId);
     const prevState = await api._db.getZoneState(homeId, zoneId) || {};
 
@@ -253,6 +260,7 @@ async function pushZoneOverlayDelete(homeId, zoneId, { tracked = false } = {}) {
     const payloadBuffer = tlv.encode(entries);
     let sentCount = 0;
     const mids = [];
+    let leaderMid = null;
     const bridge = api.findBridgeForHome(homeId);
     if (!bridge) {
         api._log('warn', `[cmd-api] No bridge connected for home ${homeId}, cannot push overlay delete`);
@@ -262,6 +270,8 @@ async function pushZoneOverlayDelete(homeId, zoneId, { tracked = false } = {}) {
         const zoneType = zoneRows.length > 0 ? zoneRows[0].type : null;
 
         const driverSerial = (circuit && circuit.driver_serial_no) ? circuit.driver_serial_no : null;
+
+        if (stillWanted && !(await stillWanted())) return { withdrawn: true };
 
         for (const dev of targetDevices) {
             if (!dev.ipv6_address) continue;
@@ -295,6 +305,7 @@ async function pushZoneOverlayDelete(homeId, zoneId, { tracked = false } = {}) {
             api.sendViaBridge(bridge.bridgeId, bridge.bridgeClient, dev.ipv6_address, dev.udp_port || 5683, coapBytes);
             sentCount++;
             mids.push(mid);
+            if (isLeader) leaderMid = mid;
         }
     }
 
@@ -303,13 +314,15 @@ async function pushZoneOverlayDelete(homeId, zoneId, { tracked = false } = {}) {
         field_6240: 'SCHEDULE',
         devicesTargeted: sentCount,
         bridgeConnected: Boolean(bridge),
-        mids
+        mids,
+        leaderMid
     };
-    if (!tracked) await schedulePush.resumeSent(homeId, zoneId, result);
+    if (!tracked) schedulePush.resumeSent(homeId, zoneId, result);
     return result;
 }
 
-async function pushScheduleTransition(homeId, zoneId) {
+/** @param {Function} [opts.stillWanted] - Asked just before sending; false sends nothing */
+async function pushScheduleTransition(homeId, zoneId, { stillWanted = null } = {}) {
     const dbDevices = await api._db.getDevicesInZone(homeId, zoneId);
     const prevState = await api._db.getZoneState(homeId, zoneId) || {};
 
@@ -365,12 +378,15 @@ async function pushScheduleTransition(homeId, zoneId) {
     const payloadBuffer = tlv.encode(entries);
     let sentCount = 0;
     const mids = [];
+    let leaderMid = null;
     const bridge = api.findBridgeForHome(homeId);
     if (!bridge) {
         api._log('warn', `[cmd-api] No bridge connected for home ${homeId}, cannot push schedule transition`);
     } else if (targetDevices && targetDevices.length > 0) {
         const leaderSerial = zone ? zone.measuring_device_serial : null;
         const driverSerial = (circuit && circuit.driver_serial_no) ? circuit.driver_serial_no : null;
+
+        if (stillWanted && !(await stillWanted())) return { withdrawn: true };
 
         for (const dev of targetDevices) {
             if (!dev.ipv6_address) continue;
@@ -406,10 +422,11 @@ async function pushScheduleTransition(homeId, zoneId) {
             api.sendViaBridge(bridge.bridgeId, bridge.bridgeClient, dev.ipv6_address, dev.udp_port || 5683, coapBytes);
             sentCount++;
             mids.push(mid);
+            if (isLeader) leaderMid = mid;
         }
     }
 
-    return { type: 'ScheduleTransition', zoneId, devicesTargeted: sentCount, bridgeConnected: Boolean(bridge), mids };
+    return { type: 'ScheduleTransition', zoneId, devicesTargeted: sentCount, bridgeConnected: Boolean(bridge), mids, leaderMid };
 }
 
 async function pushZoneDazzleMode(homeId, zoneId, enabled) {
