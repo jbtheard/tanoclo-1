@@ -483,6 +483,24 @@ describe('override and resume that cross each other', () => {
         expect(world.framesFor(1).length).toBeGreaterThan(1);
     });
 
+    test('a hot water override that was off, reported without a temperature, does not come back', async () => {
+        await start();
+        world.setOverlay(1, 5, { type: 'TIMER', minutes: 1 });
+        await world.minutes(3);
+        await world.valveReports(1, undefined, 3);
+        expect(world.overlays.has(1)).toBe(false);
+    });
+
+    test('a late report does not stop the resume of a room Home Assistant still owns', async () => {
+        await start({ server_schedule_enabled: 0 });
+        world.setOverlay(1, 25);
+        world.autoAck = false;
+        await world.command(1, 'preset_mode', 'schedule');
+        await world.valveReports(1, 25, 2);
+        await world.minutes(5);
+        expect(world.framesFor(1)).toHaveLength(6); // one, and the transport's five repeats
+    });
+
     test('a second device that never answers does not make the room ignore its valve', async () => {
         await start();
         world.driver = 'BU99';

@@ -339,7 +339,7 @@ async function handleZoneState(ws, frame, coapMsg, decoded, peerInfo, pathInfo) 
             await db.upsertZoneOverlay(homeId, zoneId, mode, temp, hasSetpoint).catch(err => {
                 log('error', `Failed to upsert overlay for ${zoneId}: ${err.message}`);
             });
-            schedulePush.overrideSet(homeId, zoneId);
+            await schedulePush.overrideSet(homeId, zoneId);
         }
 
         if (mqttPublisher) {

@@ -116,13 +116,23 @@ function replaceZoneState(item) {
     if (previous) dropZoneState(previous);
 }
 
-/** Stop repeating these zone-state writes. Their waitForAck rejects with COMMAND_SUPERSEDED. */
-function cancelZoneStates(mids) {
+function cancelMatching(matches) {
     for (const item of [..._latestZoneState.values()]) {
-        if (!mids.includes(item.mid)) continue;
+        if (!matches(item)) continue;
         releaseZoneState(item);
         dropZoneState(item);
     }
+}
+
+/** Stop repeating these zone-state writes. Their waitForAck rejects with COMMAND_SUPERSEDED. */
+function cancelZoneStates(mids) {
+    cancelMatching(item => mids.includes(item.mid));
+}
+
+/** Stop repeating every zone-state write this process has in flight for one zone. */
+function cancelZone(homeId, zoneId) {
+    const bridgeId = findBridgeForHome(homeId)?.bridgeId;
+    cancelMatching(item => item.bridgeId === bridgeId && Number(JSON.parse(item.resourceKey)[3]) === Number(zoneId));
 }
 
 function dropZoneState(previous) {
@@ -627,6 +637,7 @@ module.exports = {
     findBridgeForHome,
     sendViaBridge,
     cancelZoneStates,
+    cancelZone,
     scheduleRetry,
     handleAckReceived,
     clearPendingRetries,

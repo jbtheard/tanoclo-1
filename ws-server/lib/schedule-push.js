@@ -158,7 +158,7 @@ function tellMain(action, homeId, zoneId) {
 /** What the REST API process did, seen from the main process. */
 async function fromApi({ action, homeId, zoneId }) {
     if (action === 'ending') overrideEnding(homeId, zoneId);
-    else if (action === 'override') overrideSet(homeId, zoneId);
+    else if (action === 'override') await overrideSet(homeId, zoneId);
     else if (action === 'resume' && _pushResume) await queue(RESUME, homeId, zoneId);
 }
 
@@ -173,11 +173,15 @@ async function clearOverride(homeId, zoneId) {
     await db.deleteZoneOverlay(homeId, zoneId);
 }
 
-/** A new override is stored: stop a resume that is still being repeated, or it would cancel the override. */
-function overrideSet(homeId, zoneId) {
+/**
+ * A new override is stored: stop a resume that is still being repeated, or it would cancel the override.
+ * Not in a room an external scheduler owns: late valve reports are not told apart there, and one of
+ * them must not stop that room's resume.
+ */
+async function overrideSet(homeId, zoneId) {
     if (inApiProcess()) return tellMain('override', homeId, zoneId);
     const push = _pending.get(keyOf(homeId, zoneId));
-    if (!push) return;
+    if (!push || !(await followsServerSchedule(homeId, zoneId))) return;
     settle(push);
     transport.cancelZoneStates(push.mids);
 }
@@ -188,6 +192,8 @@ function overrideSet(homeId, zoneId) {
  */
 async function handOverResume(homeId, zoneId) {
     if (!inApiProcess() || !(await followsServerSchedule(homeId, zoneId))) return false;
+    // The main process cannot stop an override this process is still repeating.
+    transport.cancelZone(homeId, zoneId);
     tellMain('resume', homeId, zoneId);
     return true;
 }
@@ -219,11 +225,10 @@ async function isEndedOverride(homeId, zoneId, fields) {
         'SELECT field_6240, field_6280 FROM zone_measurements WHERE zone_id = ? AND home_id = ? AND field_6240 = ? AND timestamp >= ? GROUP BY field_6240, field_6280',
         [zoneId, homeId, mode, since]
     );
-    if (mode === OVERLAY_MODE.OFF) return sent.length > 0;
     const reported = fields['0x6280'];
-    return sent.some(({ field_6280: celsius }) => (celsius == null || reported == null)
-        ? celsius == null && reported == null
-        : Math.abs(Number(celsius) - Number(reported)) < 0.01);
+    // An override that is off is stored with a placeholder temperature, but sent and reported without one.
+    if (mode === OVERLAY_MODE.OFF || reported == null) return sent.length > 0;
+    return sent.some(({ field_6280: celsius }) => celsius != null && Math.abs(Number(celsius) - Number(reported)) < 0.01);
 }
 
 const OVERRIDE_FIELDS = ['0x6240', '0x6260', '0x6280', '0x6440', '0x61e0', '0x6200'];

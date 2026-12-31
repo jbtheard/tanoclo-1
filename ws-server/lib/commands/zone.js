@@ -31,7 +31,7 @@ async function handleZoneOverlay(req, res, homeId, zoneId) {
 }
 
 async function pushZoneOverlay(homeId, zoneId, setting, termination) {
-    schedulePush.overrideSet(homeId, zoneId);
+    await schedulePush.overrideSet(homeId, zoneId);
     const dbDevices = await api._db.getDevicesInZone(homeId, zoneId);
     const prevState = await api._db.getZoneState(homeId, zoneId) || {};
 
