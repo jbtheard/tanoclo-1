@@ -10,6 +10,7 @@ const { overlayModeFor, parsePresetCommand } = require('./overlay-codes');
 const gasEnergy = require('./gas-energy-analyzer');
 const { ingestWeather } = require('./mqtt-weather');
 const { SerialCommandQueue, commandScope } = require('./serial-command-queue');
+const pendingSetpoints = require('./pending-setpoints');
 
 let mqttClient = null;
 let db = null;
@@ -24,6 +25,158 @@ const emulatedStates = new Map();
 const pendingEsp32Retries = new Map();
 const customEnergyTopics = new Map();
 
+const PENDING_FLUSH_MS = 15000;
+let pendingFlushTimer = null;
+let pendingFlushRunning = false;
+
+/**
+ * A zone target or preset can be published from the MQTT payload alone.
+ * Unknown presets are left to the handler, which already ignores them.
+ * @returns {{key: string, generation: number}|null}
+ */
+function noteSetpoint(topic, payload) {
+    const segs = String(topic).split('/');
+    if (segs.length < 8 || segs[2] !== 'h' || segs[4] !== 'z' || segs[6] !== 'set') return null;
+    const homeId = parseInt(segs[3], 10);
+    const zoneId = parseInt(segs[5], 10);
+    if (isNaN(homeId) || isNaN(zoneId)) return null;
+    const command = segs.slice(7).join('/');
+    if (command === 'target_temperature') {
+        const temperature = parseFloat(payload);
+        if (!Number.isFinite(temperature)) return null;
+        const token = pendingSetpoints.remember(homeId, zoneId, { temperature });
+        _pub(`tado/tanoclo/h/${homeId}/z/${zoneId}/target_temperature`, temperature);
+        return token;
+    }
+    if (command === 'preset_mode' || command === 'overlay_mode') {
+        if (parsePresetCommand(payload) === null) return null;
+        const preset = String(payload).trim();
+        const token = pendingSetpoints.remember(homeId, zoneId, { preset });
+        _pub(`tado/tanoclo/h/${homeId}/z/${zoneId}/preset_mode`, preset);
+        return token;
+    }
+    return null;
+}
+
+function acceptCommand(topic, payload) {
+    const token = noteSetpoint(topic, payload);
+    return commandQueue.run(commandScope(topic), async () => {
+        try {
+            await handleCommand(topic, payload);
+            pendingSetpoints.clearIfCurrent(token);
+        } catch (err) {
+            if (token && pendingSetpoints.isDatabaseUnavailable(err)) {
+                if (log) log('warn', `[mqtt-commands] Holding setpoint ${topic} until the database accepts writes: ${err.message}`);
+                return;
+            }
+            throw err;
+        }
+    }).catch(err => {
+        if (log) log('error', `[mqtt-commands] Error handling command for topic ${topic}: ${err.message}`);
+    });
+}
+
+function withTimeout(promise, ms) {
+    return new Promise((resolve, reject) => {
+        const timer = setTimeout(() => reject(new Error('max_statement_time exceeded')), ms);
+        if (timer.unref) timer.unref();
+        promise.then(value => {
+            clearTimeout(timer);
+            resolve(value);
+        }, err => {
+            clearTimeout(timer);
+            reject(err);
+        });
+    });
+}
+
+/**
+ * One spare connection and one short statement. A table lock makes the query
+ * wait until the copy finishes, so a failed probe destroys that connection
+ * instead of returning it to the pool still blocked.
+ */
+async function databaseAcceptsQueries() {
+    const pool = db.getPool();
+    const free = pendingSetpoints.freeConnectionCount(pool);
+    if (free === 0) return false;
+    if (typeof pool.getConnection !== 'function') return false;
+    let conn;
+    let failed = false;
+    try {
+        conn = await withTimeout(pool.getConnection(), 500);
+        try {
+            await withTimeout(conn.query('SET max_statement_time=1'), 1000);
+        } catch (err) {
+            if (pendingSetpoints.isDatabaseUnavailable(err)) throw err;
+        }
+        await withTimeout(conn.query('SELECT 1'), 1500);
+    } catch (err) {
+        failed = true;
+        return false;
+    } finally {
+        if (conn) {
+            if (failed && typeof conn.destroy === 'function') conn.destroy();
+            else if (typeof conn.release === 'function') conn.release();
+        }
+    }
+    return true;
+}
+
+async function flushPendingSetpoints() {
+    if (pendingFlushRunning || !db) return { flushed: 0 };
+    pendingSetpoints.expireOld();
+    const rows = pendingSetpoints.list();
+    if (rows.length === 0) return { flushed: 0 };
+    pendingFlushRunning = true;
+    try {
+        const ready = await databaseAcceptsQueries();
+        if (!ready) return { flushed: 0, reason: 'database-unavailable' };
+        let flushed = 0;
+        for (const row of rows) {
+            const token = { key: pendingSetpoints.key(row.homeId, row.zoneId), generation: row.generation };
+            const scope = commandScope(`tado/tanoclo/h/${row.homeId}/z/${row.zoneId}/set/target_temperature`);
+            try {
+                await commandQueue.run(scope, async () => {
+                    if (row.temperature !== null && row.temperature !== undefined) {
+                        await handleCommand(
+                            `tado/tanoclo/h/${row.homeId}/z/${row.zoneId}/set/target_temperature`,
+                            String(row.temperature)
+                        );
+                    }
+                    if (row.preset) {
+                        await handleCommand(
+                            `tado/tanoclo/h/${row.homeId}/z/${row.zoneId}/set/preset_mode`,
+                            row.preset
+                        );
+                    }
+                });
+                if (pendingSetpoints.clearIfCurrent(token)) flushed += 1;
+            } catch (err) {
+                if (pendingSetpoints.isDatabaseUnavailable(err)) break;
+                if (log) log('warn', `[mqtt-commands] Pending setpoint for zone ${row.zoneId} still waiting: ${err.message}`);
+            }
+        }
+        return { flushed };
+    } finally {
+        pendingFlushRunning = false;
+    }
+}
+
+function shouldFlushPendingSetpoints() {
+    if (typeof process === 'undefined') return false;
+    return !process.env.VITEST && process.env.NODE_ENV !== 'test';
+}
+
+function startPendingFlush() {
+    if (pendingFlushTimer || !shouldFlushPendingSetpoints()) return;
+    pendingFlushTimer = setInterval(() => {
+        flushPendingSetpoints().catch(err => {
+            if (log) log('warn', `[mqtt-commands] Pending setpoint flush failed: ${err.message}`);
+        });
+    }, PENDING_FLUSH_MS);
+    if (pendingFlushTimer.unref) pendingFlushTimer.unref();
+}
+
 function init(_mqttClient, _db, _commandApi, _mqttPublisher, _log, _onStateChange) {
     mqttClient = _mqttClient;
     db = _db;
@@ -34,16 +187,14 @@ function init(_mqttClient, _db, _commandApi, _mqttPublisher, _log, _onStateChang
 
     // Subscribe to home-scoped commands
     mqttClient.subscribe('tado/tanoclo/h/+/set/#', (topic, payload) => {
-        return commandQueue.run(commandScope(topic), () => handleCommand(topic, payload)).catch(err => {
-            if (log) log('error', `[mqtt-commands] Error handling command for topic ${topic}: ${err.message}`);
-        });
+        return acceptCommand(topic, payload);
     });
 
     mqttClient.subscribe('tado/tanoclo/h/+/+/+/set/#', (topic, payload) => {
-        return commandQueue.run(commandScope(topic), () => handleCommand(topic, payload)).catch(err => {
-            if (log) log('error', `[mqtt-commands] Error handling command for topic ${topic}: ${err.message}`);
-        });
+        return acceptCommand(topic, payload);
     });
+
+    startPendingFlush();
 
     // Subscribe to emulated device telemetry and HA control topics
     mqttClient.subscribe('tado/tanoclo/emulated/+/set/#', (topic, payload) => {
@@ -967,5 +1118,6 @@ module.exports = {
     getEmulatedState,
     registerCustomEnergyTopic,
     handleGasMeterPayload,
-    handleGasCostPayload
+    handleGasCostPayload,
+    flushPendingSetpoints
 };

@@ -10,6 +10,7 @@ const path = require('path');
 const vm = require('vm');
 const Module = require('module');
 const { SerialCommandQueue, commandScope } = require('../lib/serial-command-queue');
+const pendingSetpoints = require('../lib/pending-setpoints');
 
 function deferred() {
     let resolve;
@@ -106,7 +107,7 @@ describe('per-resource command queue', () => {
 
 // Isolate the CommonJS subscriber's module state without replacing exports used
 // by the shared upstream suites. SQL, hardware and MQTT publication are fakes.
-function subscriberFixture({ holdMode = false, failMode = false } = {}) {
+function subscriberFixture({ holdMode = false, failMode = false, failQueue = null } = {}) {
     const filename = path.resolve(__dirname, '../lib/mqtt-commands.js');
     const realRequire = Module.createRequire(filename);
     const context = { module: { exports: {} }, require: realRequire, console, Buffer, setTimeout, clearTimeout };
@@ -117,10 +118,19 @@ function subscriberFixture({ holdMode = false, failMode = false } = {}) {
     const hardware = [];
     const errors = [];
     const published = [];
+    const mqttPublished = [];
     let overlay = 22;
     const measurement = { field_6200: 22, field_6280: 22, field_6240: 2 };
     const pool = {
+        async getConnection() {
+            return {
+                async query() { return [[]]; },
+                release() {},
+                destroy() {}
+            };
+        },
         async execute(sql, values) {
+            if (failQueue && failQueue()) throw new Error('Queue limit reached.');
             if (sql.includes('COALESCE(dm.field_012d') || sql.includes('FROM home_energy_settings')) return [[]];
             if (sql.startsWith('SELECT home_id, type, name')) return [[{ home_id: 1, type: 'HEATING', name: 'Test room' }]];
             if (sql.startsWith('SELECT setting_power')) return [[{ setting_power: 'ON', termination_type: 'MANUAL' }]];
@@ -146,7 +156,7 @@ function subscriberFixture({ holdMode = false, failMode = false } = {}) {
     };
     context.module.exports.init({
         subscribe(topic, callback) { subscribers.set(topic, callback); },
-        publish() {}
+        publish(topic, payload) { mqttPublished.push([topic, String(payload)]); }
     }, db, {
         async pushZoneOverlay(home, zone, setting) { hardware.push(setting.temperature.celsius); }
     }, {
@@ -156,7 +166,9 @@ function subscriberFixture({ holdMode = false, failMode = false } = {}) {
     const callback = subscribers.get('tado/tanoclo/h/+/+/+/set/#');
     return {
         send: (command, payload) => callback('tado/tanoclo/h/1/z/1/set/' + command, payload),
-        release: gate.resolve, writes, hardware, errors, published, measurement
+        release: gate.resolve,
+        flush: () => context.module.exports.flushPendingSetpoints(),
+        writes, hardware, errors, published, mqttPublished, measurement
     };
 }
 
@@ -205,5 +217,22 @@ describe('MQTT mode and temperature subscriber', () => {
         expect(fixture.errors[0]).toContain('fixture write failure');
         expect(fixture.hardware).toEqual([20]);
         expect(fixture.measurement.field_6280).toBe(20);
+    });
+
+    test('a full pool publishes the target and writes it once the database answers', async () => {
+        pendingSetpoints.resetForTests();
+        let blocked = true;
+        const fixture = subscriberFixture({ failQueue: () => blocked });
+        await fixture.send('target_temperature', '20');
+        await nextTurn();
+        expect(fixture.mqttPublished).toContainEqual(['tado/tanoclo/h/1/z/1/target_temperature', '20']);
+        expect(fixture.writes).toEqual([]);
+        expect(fixture.errors.some(message => message.includes('Holding setpoint'))).toBe(true);
+        expect(pendingSetpoints.current(1, 1)).toMatchObject({ temperature: 20 });
+        blocked = false;
+        await expect(fixture.flush()).resolves.toMatchObject({ flushed: 1 });
+        expect(fixture.writes).toEqual([20]);
+        expect(fixture.hardware).toEqual([20]);
+        expect(pendingSetpoints.current(1, 1)).toBeNull();
     });
 });

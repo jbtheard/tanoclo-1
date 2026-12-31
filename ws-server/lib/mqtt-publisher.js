@@ -8,6 +8,7 @@
 const battery = require('./battery');
 const geoUtils = require('./geo-utils');
 const { describeOverlay } = require('./overlay-codes');
+const pendingSetpoints = require('./pending-setpoints');
 const { SerialCommandQueue } = require('./serial-command-queue');
 const { deviceAvailability, zoneAvailability } = require('./availability');
 const availabilityQueue = new SerialCommandQueue();
@@ -351,7 +352,9 @@ async function publishZoneStateTelemetry(homeId, zoneId, fields, zoneRow = null)
     // While an overlay with a setpoint is active, that setpoint is what the zone is aiming for.
     // (The HA command path stores it in both fields; the web app path only sets the overlay field.)
     const overlayHasTemp = Number(overlayVal) > 0 && overlayTemp !== undefined && overlayTemp !== null;
-    _pub(`${BASE_TOPIC}/h/${homeId}/z/${zoneId}/target_temperature`, overlayHasTemp ? overlayTemp : target);
+    const pending = pendingSetpoints.current(homeId, zoneId);
+    const publishedTarget = pendingSetpoints.displayedTarget(overlayHasTemp ? overlayTemp : target, pending);
+    _pub(`${BASE_TOPIC}/h/${homeId}/z/${zoneId}/target_temperature`, publishedTarget);
     _pub(`${BASE_TOPIC}/h/${homeId}/z/${zoneId}/tado_mode`, tadoMode);
 
     if (presenceVal !== undefined) {
@@ -385,8 +388,9 @@ async function publishZoneStateTelemetry(homeId, zoneId, fields, zoneRow = null)
             }
         }
         const { hvacMode, preset } = describeOverlay({ overlayCode: overlayVal, overlay: overlayRow, zoneEnabled: enabled ?? 1 });
+        const publishedPreset = pendingSetpoints.displayedPreset(preset, pending);
         _pub(`${BASE_TOPIC}/h/${homeId}/z/${zoneId}/overlay_mode`, overlayActive ? preset : 'Schedule');
-        _pub(`${BASE_TOPIC}/h/${homeId}/z/${zoneId}/preset_mode`, preset);
+        _pub(`${BASE_TOPIC}/h/${homeId}/z/${zoneId}/preset_mode`, publishedPreset);
         _pub(`${BASE_TOPIC}/h/${homeId}/z/${zoneId}/hvac_mode`, hvacMode);
     }
 
