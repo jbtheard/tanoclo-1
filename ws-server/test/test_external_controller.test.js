@@ -15,7 +15,9 @@ test.each([false, true])('cron keeps maintenance when external controller is %s'
         const callbacks = intervals.mock.calls.map(([callback]) => callback.name);
         expect(callbacks).toContain('checkInactiveDevices');
         expect(callbacks).toContain('runCleanup');
-        for (const task of ['checkZones', 'evaluateAllHomesPresence', 'evaluateAllHomesAutoProfiles']) {
+        // checkZones always runs: in external mode it reads only the rooms handed over to it.
+        expect(callbacks).toContain('checkZones');
+        for (const task of ['evaluateAllHomesPresence', 'evaluateAllHomesAutoProfiles']) {
             expect(callbacks.includes(task)).toBe(!external);
         }
     } finally {
@@ -39,7 +41,7 @@ async function startupQueries(external) {
         cron.start({});
         for (let i = 0; i < 20; i++) await Promise.resolve();
         return {
-            zones: sql.filter(q => q.includes('last_schedule_transition_at')).length,
+            zones: sql.filter(q => q.includes('last_schedule_transition_at')),
             homes: sql.filter(q => q.trim() === 'SELECT id FROM homes').length
         };
     } finally {
@@ -51,12 +53,14 @@ async function startupQueries(external) {
     }
 }
 
-test('external scheduler mode skips the boot-time schedule pass', async () => {
+test('external scheduler mode limits the boot-time schedule pass to handed-over rooms', async () => {
     const internal = await startupQueries(false);
     const external = await startupQueries(true);
     // checkZones reads zones once; presence and auto profiles each list homes.
-    expect(internal.zones).toBe(1);
-    expect(external.zones).toBe(0);
+    expect(internal.zones).toHaveLength(1);
+    expect(internal.zones[0]).not.toContain('server_schedule_enabled');
+    expect(external.zones).toHaveLength(1);
+    expect(external.zones[0]).toMatch(/WHERE server_schedule_enabled = 1$/);
     expect(internal.homes - external.homes).toBe(2);
 });
 

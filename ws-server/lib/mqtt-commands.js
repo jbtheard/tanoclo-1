@@ -556,6 +556,21 @@ async function handleCommand(topic, payload) {
 
                 // Republish zone details
                 _pub(`tado/tanoclo/h/${homeId}/z/${zoneId}/early_start`, enabled ? 'ON' : 'OFF');
+            } else if (command === 'server_schedule') {
+                // Only matters with external_scheduler: hands this one room to the server's schedule.
+                const value = String(payload).trim().toUpperCase();
+                if (value !== 'ON' && value !== 'OFF') {
+                    if (log) log('warn', `[mqtt-commands] Ignoring server_schedule "${payload}" for zone ${zoneId}`);
+                    return;
+                }
+                let enabled = value === 'ON';
+                if (enabled && !(await db.getCurrentScheduleBlock(homeId, zoneId))) {
+                    // Without blocks the server would fall back to a fixed 20 °C.
+                    if (log) log('warn', `[mqtt-commands] Zone ${zoneId} has no schedule; not handing it to the server`);
+                    enabled = false;
+                }
+                await pool.execute('UPDATE zones SET server_schedule_enabled = ? WHERE id = ? AND home_id = ?', [enabled ? 1 : 0, zoneId, homeId]);
+                _pub(`tado/tanoclo/h/${homeId}/z/${zoneId}/server_schedule`, enabled ? 'ON' : 'OFF');
             } else if (command === 'offline_schedule_enabled') {
                 const enabled = String(payload).toUpperCase() === 'ON';
                 await commandApi.pushOfflineScheduleEnable(homeId, zoneId, enabled).catch(err => {

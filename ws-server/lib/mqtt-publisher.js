@@ -176,6 +176,7 @@ async function publishFullState() {
             _pub(`${BASE_TOPIC}/h/${zone.home_id}/z/${zone.id}/name`, zone.name);
             _pub(`${BASE_TOPIC}/h/${zone.home_id}/z/${zone.id}/type`, zone.type);
             _pub(`${BASE_TOPIC}/h/${zone.home_id}/z/${zone.id}/early_start`, zone.early_start_enabled === 1 ? 'ON' : 'OFF');
+            _pub(`${BASE_TOPIC}/h/${zone.home_id}/z/${zone.id}/server_schedule`, zone.server_schedule_enabled === 1 ? 'ON' : 'OFF');
 
             if (zone.type !== 'HOT_WATER' && zone.type !== 'DHW') {
                 _pub(`${BASE_TOPIC}/h/${zone.home_id}/z/${zone.id}/open_window`, zone.open_window_active === 1 ? 'ON' : 'OFF');

@@ -539,6 +539,7 @@ async function startServer() {
         broadcastRfKey,
         pushZoneOverlayDelete: commandApi.pushZoneOverlayDelete,
         pushScheduleTransition: commandApi.pushScheduleTransition,
+        waitForAck: commandApi.waitForAck,
         mqttPublisher,
         mqttHaDiscovery,
         onStateChange: deps.onStateChange

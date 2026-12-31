@@ -84,6 +84,7 @@ async function getCurrentScheduleBlock(homeId, zoneId) {
     );
 
     let block = blockRows.length > 0 ? blockRows[0] : null;
+    let blockDateStr = isoDateStr;
 
     // Pass 2: Wraparound (Inherit from Yesterday)
     if (!block) {
@@ -92,6 +93,11 @@ async function getCurrentScheduleBlock(homeId, zoneId) {
             [timetableId, prevDayName, prevDayName, prevDayName, prevDayName, prevDayName]
         );
         block = yBlockRows.length > 0 ? yBlockRows[0] : null;
+        // It started yesterday. Today's date would put the start in the future, and the cron
+        // would see a new block every minute until the first one of the day.
+        const yesterday = new Date(`${isoDateStr}T00:00:00Z`);
+        yesterday.setUTCDate(yesterday.getUTCDate() - 1);
+        blockDateStr = yesterday.toISOString().slice(0, 10);
     }
 
     if (!block) return null;
@@ -105,7 +111,7 @@ async function getCurrentScheduleBlock(homeId, zoneId) {
         } : null
     };
 
-    const startDateTimeLocal = parseLocalTimeInTimezone(`${isoDateStr} ${block.start_time}`, tzName);
+    const startDateTimeLocal = parseLocalTimeInTimezone(`${blockDateStr} ${block.start_time}`, tzName);
 
     return {
         timetableId,
