@@ -646,6 +646,12 @@ function startApiChildProcess() {
                     });
                     break;
                 }
+                case 'ZONE_RESUME_SENT': {
+                    require('./lib/schedule-push').resumeSentByApi(msg.homeId, msg.zoneId).catch(err => {
+                        log('warn', `Failed to follow the resume of zone ${msg.zoneId}: ${err.message}`);
+                    });
+                    break;
+                }
                 case 'BROADCAST_TIME': {
                     broadcastTime();
                     break;

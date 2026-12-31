@@ -14,6 +14,9 @@ const meshRecovery = require('../lib/mesh-recovery');
 const commandApi = require('../lib/command-api');
 const transport = require('../lib/coap-transport');
 const wsBridge = require('../lib/ws-bridge');
+const mqttCommands = require('../lib/mqtt-commands');
+const zoneHandlers = require('../lib/handlers/zone-handlers');
+const coapHelpers = require('../lib/handlers/coap-helpers');
 const coap = require('../lib/coap');
 const tlv = require('../lib/tlv');
 
@@ -78,6 +81,13 @@ function createWorld({ now, external = true, zones }) {
             const row = world.overlays.get(Number(params[0]));
             return [row ? [{ ...row }] : []];
         }
+        if (/^INSERT INTO zone_overlays/.test(q)) {
+            const [zone_id, home_id, setting_type, setting_power, setting_temp_celsius, setting_temp_fahrenheit,
+                termination_type, termination_duration_seconds, termination_expiry] = params;
+            world.overlays.set(Number(zone_id), { zone_id, home_id, setting_type, setting_power, setting_temp_celsius,
+                setting_temp_fahrenheit, termination_type, termination_duration_seconds, termination_expiry });
+            return [{ affectedRows: 1 }];
+        }
         if (/^DELETE FROM zone_overlays/.test(q)) {
             if (world.beforeOverlayDelete) world.beforeOverlayDelete();
             const row = world.overlays.get(Number(params[0]));
@@ -89,7 +99,8 @@ function createWorld({ now, external = true, zones }) {
         }
         if (/FROM zone_measurements/.test(q)) {
             const rows = world.measurements.filter(m => m.zone_id === Number(params[0]) &&
-                (!q.includes('field_6240 IS NOT NULL') || m.field_6240 !== null));
+                (!q.includes('field_6240 IS NOT NULL') || m.field_6240 !== null) &&
+                (!q.includes('field_6240 > 0') || m.field_6240 > 0));
             if (!rows.length) return [[]];
             const row = rows[rows.length - 1];
             // Return only the selected columns, as MariaDB does.
@@ -167,6 +178,26 @@ function createWorld({ now, external = true, zones }) {
             field_6280: celsius, field_6200: celsius, field_6260: 1, field_6020: 1, link_state: 'ONLINE', tado_mode: 'HOME'
         });
     };
+    const quietPublisher = {
+        publishZoneStateTelemetry: async () => { }, publishZoneTelemetry: async () => { }
+    };
+    vi.spyOn(coapHelpers, 'sendCoAPAck').mockImplementation(() => { });
+    zoneHandlers.init({ db, coap, tlv, config, ZS_SCHEMA: commandApi.ZS_SCHEMA, mqttPublisher: null, ipv6ToDevice: new Map() });
+    /** What the valve reports by itself: 'z/s' with an override on it. */
+    world.valveReports = async (zone, celsius, mode = 3) => {
+        await zoneHandlers.handleZoneState({}, {}, { code: coap.CODE_PUT }, {
+            fields: { '0x61e0': 1, '0x6200': 17, '0x6240': mode, '0x6260': 1, '0x6280': celsius }
+        }, {}, { homeId: HOME, zoneId: zone });
+        await vi.advanceTimersByTimeAsync(1000);
+    };
+    /** Another part of the server writes the room's state to the valve, without the resume flag. */
+    world.pushTransition = zone => commandApi.pushScheduleTransition(HOME, zone);
+    const subscribers = new Map();
+    mqttCommands.init({ subscribe: (topic, fn) => subscribers.set(topic, fn), publish() { } },
+        db, commandApi, quietPublisher, () => { }, () => { });
+    /** A command from Home Assistant, through the real subscriber. */
+    world.command = (zone, command, payload) =>
+        subscribers.get('tado/tanoclo/h/+/+/+/set/#')(`tado/tanoclo/h/${HOME}/z/${zone}/set/${command}`, payload);
     world.start = async () => {
         cron.start({
             broadcastTime: () => { }, broadcastRfKey: () => { },

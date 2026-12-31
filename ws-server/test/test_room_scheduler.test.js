@@ -145,15 +145,48 @@ describe('timed override expiry', () => {
         expect(world.framesFor(1)).toHaveLength(count);
     });
 
-    test('a silent valve is not retried for ever', async () => {
+    test('a valve that stays silent for hours still gets the resume, at a slower pace', async () => {
         world = createWorld({ now: '2027-01-04T10:00:00Z', zones });
         world.setOverlay(1, 25, { type: 'TIMER', minutes: 1 });
         world.autoAck = false;
         await world.start();
-        await world.minutes(90);
+        await world.minutes(120);
+        const mids = () => new Set(world.framesFor(1).map(f => f.mid)).size;
+        const before = mids();
+        await world.minutes(60);
+        expect(mids() - before).toBeGreaterThanOrEqual(2);
+        expect(mids() - before).toBeLessThanOrEqual(4);
+        world.autoAck = true;
+        await world.minutes(20);
+        expect(world.framesFor(1).at(-1)).toMatchObject(RESUME);
         const count = world.framesFor(1).length;
         await world.minutes(60);
         expect(world.framesFor(1)).toHaveLength(count);
+    });
+
+    test('a block change after many failed tries still ends the override', async () => {
+        world = createWorld({
+            now: '2027-01-04T05:00:00Z', zones: [{ ...zones[0], last_schedule_transition_at: '2027-01-04T00:00:30.000Z' }]
+        });
+        world.setOverlay(1, 25, { type: 'TIMER', minutes: 1 });
+        world.autoAck = false;
+        await world.start();
+        await world.minutes(118);
+        world.autoAck = true;
+        await world.minutes(6);
+        expect(world.framesFor(1).at(-1)).toMatchObject({ '0x6240': 0, '0x6440': 1, '0x6200': 20 });
+    });
+
+    test('a resume replaced by another message before the valve confirmed it is sent again', async () => {
+        world = createWorld({ now: '2027-01-04T10:00:00Z', zones });
+        world.setOverlay(1, 25, { type: 'TIMER', minutes: 1 });
+        world.autoAck = false;
+        await world.start();
+        await world.minutes(2);
+        world.autoAck = true;
+        await world.pushTransition(1);
+        await world.minutes(3);
+        expect(world.framesFor(1).at(-1)).toMatchObject(RESUME);
     });
 
     test('a new override set while the resume waits is not cancelled', async () => {
@@ -228,4 +261,130 @@ test('a block that runs past midnight is not started again every minute', async 
     const atMidnight = world.framesFor(1).length;
     await world.minutes(20);
     expect(world.framesFor(1)).toHaveLength(atMidnight);
+});
+
+describe('override cleared by a command', () => {
+    const scheduled = { blocks: DAY, last_schedule_transition_at: '2027-01-04T09:00:30.000Z' };
+    const clears = [['mode', 'auto'], ['preset_mode', 'schedule'], ['overlay_clear', '']];
+
+    test.each(clears)('%s %s is sent again until the valve confirms it', async (command, payload) => {
+        world = createWorld({ now: '2027-01-04T10:00:00Z', zones: [{ id: 1, ...scheduled, server_schedule_enabled: 1 }] });
+        world.setOverlay(1, 25);
+        await world.start();
+        world.autoAck = false;
+        await world.command(1, command, payload);
+        const firstMid = world.framesFor(1).at(-1).mid;
+        await world.minutes(2);
+        world.autoAck = true;
+        await world.minutes(6);
+        expect(world.framesFor(1).at(-1)).toMatchObject({ '0x6240': 0, '0x6440': 1, '0x6200': 17 });
+        expect(world.framesFor(1).at(-1).mid).not.toBe(firstMid);
+    });
+
+    test('a clear while the bridge is away is sent when it returns', async () => {
+        world = createWorld({ now: '2027-01-04T10:00:00Z', zones: [{ id: 1, ...scheduled, server_schedule_enabled: 1 }] });
+        world.setOverlay(1, 25);
+        await world.start();
+        world.disconnectBridge();
+        await world.command(1, 'preset_mode', 'schedule');
+        await world.minutes(30);
+        world.connectBridge();
+        await world.minutes(1);
+        expect(world.framesFor(1).at(-1)).toMatchObject({ '0x6240': 0, '0x6440': 1 });
+    });
+
+    test('a confirmed clear is sent once', async () => {
+        world = createWorld({ now: '2027-01-04T10:00:00Z', zones: [{ id: 1, ...scheduled, server_schedule_enabled: 1 }] });
+        world.setOverlay(1, 25);
+        await world.start();
+        await world.command(1, 'preset_mode', 'schedule');
+        await world.minutes(30);
+        expect(world.framesFor(1)).toHaveLength(1);
+    });
+
+    test('a room Home Assistant still owns gets no retries', async () => {
+        world = createWorld({ now: '2027-01-04T10:00:00Z', zones: [{ id: 2, ...scheduled }] });
+        world.setOverlay(2, 25);
+        await world.start();
+        world.disconnectBridge();
+        await world.command(2, 'preset_mode', 'schedule');
+        await world.minutes(5);
+        world.connectBridge();
+        await world.minutes(5);
+        expect(world.framesFor(2)).toEqual([]);
+    });
+});
+
+describe('override until the next schedule change', () => {
+    test.each([['preset_mode', 'Until next schedule change'], ['mode', 'next_schedule']])('%s %s ends at the next block', async (command, payload) => {
+        world = createWorld({
+            now: '2027-01-04T06:30:00Z',
+            zones: [{ id: 1, blocks: DAY, server_schedule_enabled: 1, last_schedule_transition_at: '2027-01-04T00:00:30.000Z' }]
+        });
+        world.setOverlay(1, 22);
+        await world.start();
+        await world.command(1, command, payload);
+        await world.minutes(25);
+        expect(world.overlays.has(1)).toBe(true);
+        await world.minutes(8);
+        expect(world.overlays.has(1)).toBe(false);
+        expect(world.framesFor(1).at(-1)).toMatchObject({ '0x6240': 0, '0x6440': 1, '0x6200': 20 });
+    });
+});
+
+describe('valve report that crosses the resume', () => {
+    const zones = [{ id: 1, blocks: DAY, server_schedule_enabled: 1, last_schedule_transition_at: '2027-01-04T09:00:30.000Z' }];
+
+    test('the ended override does not come back', async () => {
+        world = createWorld({ now: '2027-01-04T10:00:00Z', zones });
+        world.setOverlay(1, 25, { type: 'TIMER', minutes: 1 });
+        await world.start();
+        await world.minutes(3);
+        const count = world.framesFor(1).length;
+        await world.valveReports(1, 25);
+        expect(world.overlays.has(1)).toBe(false);
+        expect(world.latest(1)).toMatchObject({ field_6240: 0, field_6280: null, field_6260: 0, field_6200: 17 });
+        expect(world.framesFor(1).length).toBeGreaterThan(count);
+        expect(world.framesFor(1).at(-1)).toMatchObject({ '0x6240': 0, '0x6440': 1 });
+    });
+
+    test('a valve that comes back hours later still holding it is told at once', async () => {
+        world = createWorld({ now: '2027-01-04T10:00:00Z', zones });
+        world.setOverlay(1, 25, { type: 'TIMER', minutes: 1 });
+        world.autoAck = false;
+        await world.start();
+        await world.minutes(180);
+        world.autoAck = true;
+        const mid = world.framesFor(1).at(-1).mid;
+        await world.valveReports(1, 25);
+        expect(world.overlays.has(1)).toBe(false);
+        expect(world.framesFor(1).at(-1).mid).not.toBe(mid);
+    });
+
+    test('a different temperature set on the valve is a new override', async () => {
+        world = createWorld({ now: '2027-01-04T10:00:00Z', zones });
+        world.setOverlay(1, 25, { type: 'TIMER', minutes: 1 });
+        await world.start();
+        await world.minutes(3);
+        await world.valveReports(1, 21, 2);
+        expect(world.overlays.get(1)).toMatchObject({ setting_temp_celsius: 21, termination_type: 'MANUAL' });
+    });
+
+    test('the same temperature set on the valve later is a new override', async () => {
+        world = createWorld({ now: '2027-01-04T10:00:00Z', zones });
+        world.setOverlay(1, 25, { type: 'TIMER', minutes: 1 });
+        await world.start();
+        await world.minutes(15);
+        await world.valveReports(1, 25, 2);
+        expect(world.overlays.has(1)).toBe(true);
+    });
+
+    test('a room Home Assistant still owns keeps what its valve reports', async () => {
+        world = createWorld({ now: '2027-01-04T10:00:00Z', zones: [{ ...zones[0], server_schedule_enabled: 0 }] });
+        world.setOverlay(1, 25);
+        await world.start();
+        await world.command(1, 'preset_mode', 'schedule');
+        await world.valveReports(1, 25, 2);
+        expect(world.overlays.has(1)).toBe(true);
+    });
 });

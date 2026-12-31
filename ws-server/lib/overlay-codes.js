@@ -29,6 +29,11 @@ const PRESET_MODES = Object.freeze([PRESET.TIMER, PRESET.NEXT_BLOCK, PRESET.MANU
 
 const NEXT_BLOCK_TYPES = new Set(['NEXT_TIME_BLOCK', 'NEXT_BLOCK', 'TADO_MODE']);
 
+/** Does an overlay of this termination type end when the next schedule block starts? */
+function endsAtNextBlock(terminationType) {
+    return NEXT_BLOCK_TYPES.has(String(terminationType || '').toUpperCase());
+}
+
 /**
  * Overlay mode code for an overlay about to be applied.
  * Hot water zones keep a termination-based code even when switched off.
@@ -44,7 +49,7 @@ function overlayModeFor({ power = 'ON', terminationType = 'MANUAL', isHotWater =
 function presetForTermination(terminationType) {
     const t = String(terminationType || 'MANUAL').toUpperCase();
     if (t === 'TIMER') return PRESET.TIMER;
-    if (NEXT_BLOCK_TYPES.has(t)) return PRESET.NEXT_BLOCK;
+    if (endsAtNextBlock(t)) return PRESET.NEXT_BLOCK;
     return PRESET.MANUAL;
 }
 
@@ -97,6 +102,7 @@ module.exports = {
     PRESET,
     PRESET_MODES,
     PRESET_NONE,
+    endsAtNextBlock,
     overlayModeFor,
     presetForTermination,
     parsePresetCommand,

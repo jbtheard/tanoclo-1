@@ -17,94 +17,16 @@ const meshRecovery = require('./mesh-recovery');
 const { pruneAllSnapshots } = require('./snapshot-cleanup');
 const moldDetector = require('./mold-detector');
 const valveExercise = require('./valve-exercise');
+const schedulePush = require('./schedule-push');
 
 let _broadcastTimeFn = null;
 let _broadcastRfKeyFn = null;
-let _pushZoneOverlayDeleteFn = null;
-let _pushScheduleTransitionFn = null;
 let _mqttPublisher = null;
 let _mqttHaDiscovery = null;
 let _onStateChangeFn = null;
-let _waitForAckFn = null;
 
 const _intervals = [];
 const _timeouts = [];
-
-/**
- * Zone pushes that have not been confirmed yet, one per zone: "H:Z" -> { type, homeId, zoneId, attempts, waiting }.
- * Every retry rebuilds the frame from the current state, so only the kind of push is kept.
- */
-const _pendingPushes = new Map();
-const MAX_PUSH_ATTEMPTS = 10;
-// Longer than the transport's own retransmissions (about 185 s), which reject first.
-const PUSH_ACK_TIMEOUT_MS = 200 * 1000;
-
-function queueZonePush(type, homeId, zoneId) {
-    const key = `${homeId}:${zoneId}`;
-    const previous = _pendingPushes.get(key);
-    // A resume that never arrived still has to be a resume: only that frame ends the override on the valve.
-    const kind = previous?.type === 'pushZoneOverlayDelete' ? previous.type : type;
-    const push = { type: kind, homeId, zoneId, attempts: 0, waiting: false };
-    _pendingPushes.set(key, push);
-    return sendZonePush(key, push);
-}
-
-/** Is this push still wanted? Not if the room was taken back, or an override now owns the valve. */
-async function isPushStillWanted({ homeId, zoneId }) {
-    if (config.externalScheduler) {
-        const [zones] = await db.getPool().execute('SELECT server_schedule_enabled FROM zones WHERE id = ? AND home_id = ?', [zoneId, homeId]);
-        if (Number(zones[0]?.server_schedule_enabled) !== 1) return false;
-    }
-    return !(await db.getZoneOverlay(homeId, zoneId));
-}
-
-async function sendZonePush(key, push) {
-    const settle = () => { if (_pendingPushes.get(key) === push) _pendingPushes.delete(key); };
-    const failed = (reason) => {
-        push.waiting = false;
-        push.attempts += 1;
-        if (push.attempts >= MAX_PUSH_ATTEMPTS) {
-            log('warn', `${push.type} for H:${push.homeId} Z:${push.zoneId} abandoned after ${push.attempts} attempts: ${reason}`);
-            settle();
-        } else {
-            log('warn', `${push.type} for H:${push.homeId} Z:${push.zoneId} not confirmed, will retry: ${reason}`);
-        }
-    };
-
-    push.waiting = true;
-    try {
-        if (!(await isPushStillWanted(push))) return settle();
-        const fn = (push.type === 'pushZoneOverlayDelete' ? _pushZoneOverlayDeleteFn : _pushScheduleTransitionFn)
-            || _pushZoneOverlayDeleteFn;
-        if (!fn) return settle();
-
-        const result = await fn(push.homeId, push.zoneId);
-        if (result?.bridgeConnected === false) {
-            // Nothing was sent. Keep it without counting an attempt: the bridge can be away for hours.
-            push.waiting = false;
-            return;
-        }
-        if (!_waitForAckFn || !result?.mids?.length) return settle();
-
-        // Not awaited: a sleeping valve must not hold up the other rooms.
-        Promise.all(result.mids.map(mid => _waitForAckFn(mid, PUSH_ACK_TIMEOUT_MS))).then(acks => {
-            if (acks.every(ack => ack.ok)) settle();
-            else failed('rejected by the device');
-        }).catch(err => {
-            if (err.code === 'COMMAND_SUPERSEDED') settle();
-            else failed(err.message);
-        });
-    } catch (err) {
-        failed(err.message);
-    }
-}
-
-async function processPendingPushes() {
-    if (db.isOffline()) return;
-    for (const [key, push] of [..._pendingPushes]) {
-        if (!push.waiting) await sendZonePush(key, push);
-    }
-}
 
 /**
  * Initialize and start the cron service
@@ -116,12 +38,10 @@ async function processPendingPushes() {
 function start({ broadcastTime, broadcastRfKey, pushZoneOverlayDelete, pushScheduleTransition, mqttPublisher, mqttHaDiscovery, onStateChange, waitForAck }) {
     _broadcastTimeFn = broadcastTime;
     _broadcastRfKeyFn = broadcastRfKey;
-    _pushZoneOverlayDeleteFn = pushZoneOverlayDelete;
-    _pushScheduleTransitionFn = pushScheduleTransition;
+    schedulePush.start({ pushZoneOverlayDelete, pushScheduleTransition, waitForAck });
     _mqttPublisher = mqttPublisher;
     _mqttHaDiscovery = mqttHaDiscovery;
     _onStateChangeFn = onStateChange;
-    _waitForAckFn = waitForAck;
 
     log('info', 'Cron service started');
 
@@ -166,7 +86,7 @@ function start({ broadcastTime, broadcastRfKey, pushZoneOverlayDelete, pushSched
     }, 60 * 60 * 1000));
 
     // 7. Unconfirmed zone pushes (Every 30 seconds)
-    _intervals.push(setInterval(processPendingPushes, 30 * 1000));
+    _intervals.push(setInterval(schedulePush.retry, 30 * 1000));
 
     // 8. HA Discovery re-publish (Every 24 hours backup)
     _intervals.push(setInterval(() => {
@@ -313,7 +233,7 @@ async function resumeHandedOverRooms() {
     if (!config.externalScheduler || db.isOffline()) return;
     try {
         const [zones] = await db.getPool().execute('SELECT id, home_id FROM zones WHERE server_schedule_enabled = 1');
-        for (const zone of zones) await queueZonePush('pushZoneOverlayDelete', zone.home_id, zone.id);
+        for (const zone of zones) await schedulePush.queue('pushZoneOverlayDelete', zone.home_id, zone.id);
     } catch (err) {
         log('error', `resumeHandedOverRooms error: ${err.message}`);
     }
@@ -513,7 +433,7 @@ async function maintenanceZone(homeId, zoneId, zoneData, initialOverlay) {
                     .catch(e => log('debug', `[cron] Zone state publish failed for H:${homeId} Z:${zoneId}: ${e.message}`));
             }
             // Only the overlay delete carries the resume flag (0x6440) that ends an override on the valve.
-            await queueZonePush(overlayExpired ? 'pushZoneOverlayDelete' : 'pushScheduleTransition', homeId, zoneId);
+            await schedulePush.queue(overlayExpired ? 'pushZoneOverlayDelete' : 'pushScheduleTransition', homeId, zoneId);
         }
 
     } catch (err) {
@@ -696,7 +616,7 @@ function stop() {
     for (const id of _timeouts) clearTimeout(id);
     _intervals.length = 0;
     _timeouts.length = 0;
-    _pendingPushes.clear();
+    schedulePush.stop();
     log('info', 'Cron service stopped');
 }
 

@@ -6,7 +6,7 @@
 'use strict';
 
 const { getLocalParts, parseLocalTimeInTimezone } = require('./utils');
-const { overlayModeFor, parsePresetCommand } = require('./overlay-codes');
+const { overlayModeFor, parsePresetCommand, endsAtNextBlock } = require('./overlay-codes');
 const gasEnergy = require('./gas-energy-analyzer');
 const { ingestWeather } = require('./mqtt-weather');
 const { ingestHvac } = require('./mqtt-hvac');
@@ -682,7 +682,7 @@ async function applyOverlayMqtt(homeId, zoneId, zoneType, setting, termination) 
     if (termType === 'TIMER') {
         termDuration = termination?.durationInSeconds || 3600;
         termExpiry = new Date(Date.now() + termDuration * 1000).toISOString();
-    } else if (termType === 'NEXT_TIME_BLOCK') {
+    } else if (endsAtNextBlock(termType)) {
         const nextBlock = await db.getNextScheduleBlock(homeId, zoneId);
         if (nextBlock && nextBlock.startTime) {
             const tzName = await db.getHomeTimezone(homeId, zoneId);

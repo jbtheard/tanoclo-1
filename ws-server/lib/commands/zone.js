@@ -11,6 +11,7 @@ const crypto = require('crypto');
 const { getNextMid } = require('../coap-transport');
 const api = require('../command-api');
 const { overlayModeFor } = require('../overlay-codes');
+const schedulePush = require('../schedule-push');
 
 async function handleZoneOverlay(req, res, homeId, zoneId) {
     const body = (req.body || {});
@@ -203,7 +204,8 @@ async function handleZoneOverlayDelete(req, res, homeId, zoneId) {
     }
 }
 
-async function pushZoneOverlayDelete(homeId, zoneId) {
+/** @param {boolean} [opts.tracked] - The caller follows the acknowledgement itself. */
+async function pushZoneOverlayDelete(homeId, zoneId, { tracked = false } = {}) {
     const dbDevices = await api._db.getDevicesInZone(homeId, zoneId);
     const prevState = await api._db.getZoneState(homeId, zoneId) || {};
 
@@ -296,13 +298,15 @@ async function pushZoneOverlayDelete(homeId, zoneId) {
         }
     }
 
-    return {
+    const result = {
         type: 'OverlayDelete',
         field_6240: 'SCHEDULE',
         devicesTargeted: sentCount,
         bridgeConnected: Boolean(bridge),
         mids
     };
+    if (!tracked) await schedulePush.resumeSent(homeId, zoneId, result);
+    return result;
 }
 
 async function pushScheduleTransition(homeId, zoneId) {
